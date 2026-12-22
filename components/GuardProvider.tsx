@@ -28,9 +28,11 @@ import {
 import { usePathname, useRouter } from "next/navigation";
 import type { rpc } from "@stellar/stellar-sdk";
 import { createServer } from "../lib/guard/chain.ts";
+import { hydrateNetworkConfig, networkClientInitOptions } from "../lib/guard/networkSettings.ts";
+import { useActiveNetwork } from "../lib/guard/useNetworkConfig.ts";
 import { readGuardSnapshot, type GuardSnapshot } from "../lib/guard/guardOps.ts";
 import { NETWORK } from "../lib/guard/network.ts";
-import { POLLING, jitteredInterval } from "../lib/guard/polling.ts";
+import { POLLING, jitteredInterval, startRefreshTimer } from "../lib/guard/polling.ts";
 import {
   FEED_SWITCH_HISTORY_LEDGERS,
   GuardFeed,
@@ -49,8 +51,24 @@ import {
   MultiGuardFeed,
   feedGapNotices,
   type FeedGapNotice,
+  type FeedPollResult,
   type FeedSource,
 } from "../lib/guard/feedSubscriptions.ts";
+import {
+  createPollGate,
+  feedGuardFailures,
+  pollRound,
+  type FeedGuardFailure,
+  type FeedRefreshOutcome,
+  type PollGate,
+} from "../lib/guard/feedRefresh.ts";
+import {
+  loadTailSelection,
+  planTailSources,
+  prunePinned,
+  saveTailSelection,
+} from "../lib/guard/feedSelection.ts";
+import { POLL_OFF, pollHealth, type PollHealth } from "../lib/guard/feedHealth.ts";
 import {
   createRegistryAnnouncer,
   createRegistryChangeFilter,
@@ -71,10 +89,17 @@ import {
   defaultGuard,
   loadInstances,
   removeInstance as removeSavedInstance,
+  removeInstances as removeSavedInstancesBulk,
   renameInstance as renameSavedInstance,
   type GuardInstance,
 } from "../lib/guard/instance.ts";
-import { addGuard, fallbackAfterRemoval, registryAfterChange } from "../lib/guard/registry.ts";
+import {
+  addGuard,
+  fallbackAfterRemoval,
+  registryAfterChange,
+  restoreRegistryBackup,
+  type RegistryBackup,
+} from "../lib/guard/registry.ts";
 import { readStatus, readPolicy, readWindow, verifyWasmIdentity } from "../lib/guard/chain.ts";
 import { currentAddress, freighterSigner, type ConnectedWallet } from "../lib/guard/wallet.ts";
 import {
@@ -96,7 +121,8 @@ import {
   type NetworkMismatch,
   type NetworkSwitchOutcome,
 } from "../lib/guard/networkSwitch.ts";
-import { isObserverSession, readSourceFor } from "../lib/guard/observerMode.ts";
+import { assertWriteAllowed, isObserverSession, readSourceFor } from "../lib/guard/observerMode.ts";
+import { createWalletSessionGuard } from "../lib/guard/walletSession.ts";
 import { memoryWiper } from "../lib/guard/memoryWiper.ts";
 import type { WalletSigner } from "../lib/guard/submit.ts";
 import {
@@ -109,6 +135,7 @@ import {
   DEMO_BASE_LEDGER,
   DEMO_GUARD,
   DEMO_INSTANCE,
+  DEMO_READ_ONLY_TEXT,
   demoEvents,
   demoFlagFromQuery,
   demoSnapshot,
@@ -133,6 +160,35 @@ const RANGE_PRESET_LABELS: Record<Exclude<RangePreset, "custom">, string> = {
   "1h": "last 1 hour",
   "24h": "last 24 hours",
   "7d": "last 7 days",
+};
+
+/**
+ * The raw liveness inputs for one tab's tail (#311).
+ *
+ * Kept as its own state object, separate from the event buffer, because the two
+ * answer different questions: this one answers "is the poller alive", and the
+ * buffer answers "what did the guard do". A round that returned zero events moves
+ * `lastSuccessAt` forward and leaves `eventsInLastRound` at 0 — that combination
+ * is the state this issue is about, and it only survives if the two are stored
+ * apart.
+ */
+interface PollRaw {
+  /** A round is in flight right now. */
+  polling: boolean;
+  lastSuccessAt: string | null;
+  lastAttemptAt: string | null;
+  lastFailureAt: string | null;
+  error: string | null;
+  eventsInLastRound: number;
+}
+
+const INITIAL_POLL: PollRaw = {
+  polling: false,
+  lastSuccessAt: null,
+  lastAttemptAt: null,
+  lastFailureAt: null,
+  error: null,
+  eventsInLastRound: 0,
 };
 
 export interface GuardContextValue {
@@ -169,13 +225,30 @@ export interface GuardContextValue {
   addInstance: (guard: string, label: string) => Promise<{ ok: boolean; error?: string }>;
   /** Delete an operator-saved guard, clearing the state scoped to it. */
   removeInstance: (guard: string) => void;
+  /**
+   * Remove several saved guards in one write (#302), clearing the state scoped
+   * to each one that really left the registry. Resolves `true` only when the
+   * write landed, so a caller can offer an undo for a change that happened.
+   */
+  removeInstances: (guards: readonly string[]) => boolean;
+  /** Merge a backup of the registry back in — the one-step undo of a cleanup. */
+  restoreRegistry: (backup: RegistryBackup) => void;
   /** Rename a saved guard (a known instance gets a saved override). */
   renameInstance: (guard: string, label: string) => void;
   snapshot: GuardSnapshot | null;
   snapshotError: string | null;
   refreshing: boolean;
+  /** Last successful chain read refresh timestamp (ms since epoch). */
+  lastRefresh: number | null;
   refresh: () => Promise<void>;
-  /** Per-read retry (issue #36): re-invoke ONLY one failed snapshot read. */
+  /**
+   * Per-read retry (issue #36, #386): re-invoke ONLY one failed snapshot read.
+   *
+   * Bound to the guard/network context it started in: when the active guard or
+   * the RPC server changes while the re-read is in flight, the late response
+   * belongs to a world the operator has left and is discarded — no merge, no
+   * announcement — instead of painting over the new context's view.
+   */
   retryRead: (field: SnapshotField) => Promise<void>;
   /** The snapshot field currently re-reading, if any. */
   retryingField: SnapshotField | null;
@@ -183,6 +256,7 @@ export interface GuardContextValue {
     watching: boolean;
     latestLedger: number | null;
     error: string | null;
+    /** ISO time of the last poll *attempt*. Not a success claim — see `health`. */
     lastPolledAt: string | null;
     /** The guards currently tailed (up to `FEED_GUARD_CAP`), with their labels. */
     guards: FeedSource[];
@@ -191,13 +265,44 @@ export interface GuardContextValue {
     /** Labels of the excluded guards, so the cap can be named, not just counted. */
     cappedLabels: string[];
     /**
+     * Poll liveness, kept apart from whether events arrived (#311). Derived from
+     * the last successful round, the in-flight flag and the last failure — never
+     * from the row count, so a quiet guard reads as healthy rather than broken.
+     */
+    health: PollHealth;
+    /**
      * Guards whose feed has a known hole or an unsettled position. Empty does
      * not mean complete — only that no discontinuity has been detected.
      */
     gaps: FeedGapNotice[];
+    /**
+     * Every tailed guard whose last poll round failed, in tailing order (#488).
+     *
+     * This is a list rather than a string because one guard's failure used to be
+     * the only failure the panel could see: with three of five guards down, the
+     * operator fixed the one that was named and still saw nothing from the rest.
+     * `error` stays for a round that never reached the per-guard stage at all —
+     * the two are different failures and are rendered separately.
+     */
+    failures: FeedGuardFailure[];
+    /**
+     * Ask the RPC for the current window again now, without discarding the
+     * cursor (#488). Resolves once the press has been served — either by the
+     * round it ran itself or, when a round was already in flight, by the moment
+     * that request was remembered. Returns null when nothing is being watched.
+     */
+    refresh: () => Promise<FeedRefreshOutcome | null>;
   };
   startWatching: () => void;
   stopWatching: () => void;
+  /**
+   * The guards the operator chose to spend feed capacity on (#310), in their own
+   * order. The guard on screen is always tailed regardless, and the remaining
+   * slots fill from the registry.
+   */
+  tailSelection: string[];
+  /** Add or remove one guard from the tailed set, then re-tail immediately. */
+  toggleTailedGuard: (guard: string) => void;
   /**
    * Stream display controls. Pausing freezes the table while polling carries on
    * in the background; new events queue until resume.
@@ -223,6 +328,13 @@ export interface GuardContextValue {
   queryRange: (range: TimeRange, preset: RangePreset) => Promise<void>;
   /** Human-readable label of the range currently displayed, or null when live. */
   rangeLabel: string | null;
+  /**
+   * The bounds of the range currently displayed, or null when the feed is on the
+   * live tail. #309: an export preview must name the range it applied, and a label
+   * like "Last 24 Hours" is not a bound — this is the same `TimeRange` that was
+   * queried, so the preview and the rows on screen cannot disagree.
+   */
+  exportRange: TimeRange | null;
   /**
    * Tell the other open tabs that this one changed something. The provider adds
    * the active guard, so callers only name the change.
@@ -273,7 +385,21 @@ export function GuardProvider({
    */
   server?: rpc.Server;
 }) {
-  const server = useMemo(() => serverOverride ?? createServer(NETWORK.rpcUrl), [serverOverride]);
+  const activeNetwork = useActiveNetwork();
+  const activeConfig = activeNetwork.config;
+  useEffect(() => {
+    // Restore a saved preset or custom endpoint after hydration; the first render
+    // uses the build default so server and client markup agree.
+    hydrateNetworkConfig();
+  }, []);
+  const server = useMemo(() => {
+    if (serverOverride) return serverOverride;
+    const init = networkClientInitOptions(activeConfig);
+    return createServer(init.rpcUrl, {
+      expectedNetwork: init.expectedNetwork,
+      allowHttp: init.allowHttp,
+    });
+  }, [serverOverride, activeConfig]);
   // The cross-tab coordinator. It is transport-agnostic (BroadcastChannel with a
   // localStorage fallback) and inert where neither exists, so the provider never
   // branches on availability. Created once per tab.
@@ -299,10 +425,18 @@ export function GuardProvider({
   );
   const [availableProviders, setAvailableProviders] = useState<WalletProviderId[]>([]);
   const [networkMismatch, setNetworkMismatch] = useState<NetworkMismatch | null>(null);
+  // The network the wallet last reported, from any connect attempt (including a
+  // refused, mismatched one). A change is a network switch: see the effect below.
+  const [walletNetwork, setWalletNetwork] = useState<string | null>(null);
   // The connector that produced the current session. Kept in a ref because a
   // re-render must never rebuild it — a fresh connector has not been granted
   // access, and rebuilding on render would prompt the operator again.
   const connectorRef = useRef<WalletConnector | null>(null);
+  // Every connect attempt is stamped with a generation. A provider answer that
+  // arrives after a disconnect, a tab-wide disconnect announcement, or a newer
+  // attempt is dropped rather than written into state (issue #519) — otherwise
+  // a late callback would re-enable write controls for a session that is gone.
+  const sessionGuardRef = useRef(createWalletSessionGuard());
   const [instances, setInstances] = useState<GuardInstance[]>(() =>
     isDemoMode() ? [DEMO_INSTANCE] : [...KNOWN_INSTANCES],
   );
@@ -318,13 +452,21 @@ export function GuardProvider({
   const [snapshot, setSnapshot] = useState<GuardSnapshot | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [lastRefresh, setLastRefresh] = useState<number | null>(null);
   // Per-read retry state (issue #36): which single field is re-reading. Only
   // one retry is in flight at a time — the same in-flight discipline the panel
   // refresh button follows — and a retry never touches the other fields.
   const [retryingField, setRetryingField] = useState<SnapshotField | null>(null);
   const [buffer, setBuffer] = useState<StreamBuffer>(emptyStreamBuffer);
   const [rangeLabel, setRangeLabel] = useState<string | null>(null);
-  const [feed, setFeed] = useState<GuardContextValue["feed"]>({
+  const [exportRange, setExportRange] = useState<TimeRange | null>(null);
+  // #310: the operator's chosen tail set, read once from this network's bucket.
+  const [tailSelection, setTailSelection] = useState<string[]>(() => loadTailSelection());
+  // Poll liveness (#311), held apart from the event buffer so the two can never
+  // be confused by a later edit. `lastSuccessAt` is written ONLY by a round that
+  // returned; the attempt stamp lives on `feed.lastPolledAt`.
+  const [poll, setPoll] = useState<PollRaw>(INITIAL_POLL);
+  const [feed, setFeed] = useState<Omit<GuardContextValue["feed"], "health" | "refresh">>({
     watching: false,
     latestLedger: null,
     error: null,
@@ -333,6 +475,7 @@ export function GuardProvider({
     capped: 0,
     cappedLabels: [],
     gaps: [],
+    failures: [],
   });
 
   /**
@@ -348,10 +491,12 @@ export function GuardProvider({
   const clearEvents = useCallback(() => {
     setBuffer(clearStreamRows);
     setRangeLabel(null);
+    setExportRange(null);
   }, []);
   const resetEvents = useCallback(() => {
     setBuffer(emptyStreamBuffer());
     setRangeLabel(null);
+    setExportRange(null);
   }, []);
 
   // The active feed is reached only through an identity-keyed coordinator, so a
@@ -373,6 +518,16 @@ export function GuardProvider({
   // Ledgers are chain-global, so a head learned while watching guard A is the
   // valid priming point for guard B's history window (FEED_SWITCH_HISTORY_LEDGERS).
   const knownLedgerRef = useRef<number | null>(null);
+  // The single-slot lock over poll rounds for the watch that is live now (#488).
+  // It is opened by the poll effect and closed by that effect's cleanup, so it
+  // is non-null exactly while a tail is running — which is also exactly when a
+  // refresh has a window to re-read. `null` is therefore not a missing value but
+  // the answer to "should this press poll at all?".
+  const pollGateRef = useRef<PollGate | null>(null);
+  // Whether the round's result still belongs to a watch this component is
+  // showing. A ref rather than a closure variable because the round is shared
+  // with the refresh button, which is not inside the effect that owns the watch.
+  const watchActiveRef = useRef(false);
 
   /**
    * Drop every guard-scoped feed cursor at once.
@@ -388,20 +543,29 @@ export function GuardProvider({
   }, []);
 
   /**
-   * The guards to tail, active guard first.
+   * The guards to tail, in the order that decides who gets the capped slots.
    *
    * The active guard leads so the cap can never exclude the account on screen —
-   * a full registry must not starve the one the operator is looking at.
+   * a full registry must not starve the one the operator is looking at. After it
+   * come the guards the operator *chose* (#310), then the rest of the registry.
+   * `MultiGuardFeed.sync()` keeps the first `cap` sources it is handed, so this
+   * ordering is what makes selection authoritative rather than incidental: with
+   * plain registry order the five oldest saved guards were tailed by accident,
+   * and a guard added last — often the one being investigated — sat outside the
+   * feed with nothing on screen to say so.
    */
   const feedSources = useMemo<FeedSource[]>(() => {
-    const sources: FeedSource[] = [
-      { guard, label: instances.find((i) => i.guard === guard)?.label ?? "Active account" },
-    ];
-    for (const instance of instances) {
-      if (instance.guard !== guard) sources.push({ guard: instance.guard, label: instance.label });
-    }
-    return sources;
-  }, [guard, instances]);
+    const registry: FeedSource[] = instances.map((instance) => ({
+      guard: instance.guard,
+      label: instance.label,
+    }));
+    return planTailSources({
+      registry,
+      active: guard,
+      pinned: tailSelection,
+      cap: FEED_GUARD_CAP,
+    }).ordered;
+  }, [guard, instances, tailSelection]);
   // The active guard, readable from the (long-lived) sync listener without
   // re-subscribing on every guard change.
   const guardRef = useRef(guard);
@@ -422,6 +586,17 @@ export function GuardProvider({
   // abort/ignore-stale pattern the issue's concurrency test pins; without it the
   // slower of two overlapping `refresh()` calls wins the `setSnapshot` race.
   const readEpochRef = useRef(0);
+
+  // A change of RPC server (the test seam, and any future network switch) is a
+  // context change for every in-flight read, exactly like a guard switch: the
+  // epoch moves so a read issued against the old server is discarded rather
+  // than merged. On mount there is no previous server, so nothing is bumped.
+  const lastServerRef = useRef(server);
+  useEffect(() => {
+    if (lastServerRef.current === server) return;
+    lastServerRef.current = server;
+    readEpochRef.current += 1;
+  }, [server]);
 
   // The coordinator is deliberately never closed by an effect cleanup: React's
   // development StrictMode mount/unmount/mount cycle would close the channel on
@@ -496,8 +671,8 @@ export function GuardProvider({
   // `?network=` that decode refused to adopt is dropped from the URL by this
   // first write, while unrelated parameters (`?demo=true`) pass through.
   useEffect(() => {
-    writeUrlState({ guard, network: NETWORK.name });
-  }, [guard]);
+    writeUrlState({ guard, network: activeConfig.name });
+  }, [guard, activeConfig.name]);
 
   // The active tab, in both directions. On the first run a tab the shared URL
   // already named is *preserved* — it is what the console page's restore reads
@@ -560,16 +735,17 @@ export function GuardProvider({
     const preferred = loadPreferredProvider();
     if (!canReconnectSilently(preferred)) return;
     let cancelled = false;
+    const attempt = sessionGuardRef.current.begin();
     void (async () => {
       try {
         const id = preferred ?? "freighter";
         const connector = createWalletConnector(id, scope);
         const address = await connector.getPublicKey();
-        if (!address || cancelled) return;
+        if (!address || cancelled || !sessionGuardRef.current.isCurrent(attempt)) return;
         const network = await connector.getNetwork();
-        if (cancelled) return;
-        const mismatch = detectNetworkMismatch(network.passphrase, NETWORK.passphrase, {
-          targetNetwork: NETWORK.name,
+        if (cancelled || !sessionGuardRef.current.isCurrent(attempt)) return;
+        const mismatch = detectNetworkMismatch(network.passphrase, activeConfig.passphrase, {
+          targetNetwork: activeConfig.name,
           walletNetwork: network.name,
         });
         if (mismatch) {
@@ -593,21 +769,36 @@ export function GuardProvider({
     return () => {
       cancelled = true;
     };
-  }, [demo, scope]);
+  }, [demo, scope, activeConfig.passphrase, activeConfig.name]);
 
   const connect = useCallback(
     async (preferred?: WalletProviderId) => {
       const id = preferred ?? providerId ?? "freighter";
+      // Demo mode is read-only on every route, including a write route opened
+      // directly: no wallet means nothing can be signed or submitted.
+      if (demoRef.current) {
+        setWalletError(DEMO_READ_ONLY_TEXT);
+        return;
+      }
+      const attempt = sessionGuardRef.current.begin();
       setConnecting(true);
       setWalletError(null);
       setNetworkMismatch(null);
       try {
         const connector = createWalletConnector(id, scope);
         const connection = await connector.connect();
-        const mismatch = detectNetworkMismatch(connection.network.passphrase, NETWORK.passphrase, {
-          targetNetwork: NETWORK.name,
-          walletNetwork: connection.network.name,
-        });
+        // Superseded or disconnected while the provider was thinking: this
+        // answer is stale, so it neither enables a session nor reports an error.
+        if (!sessionGuardRef.current.isCurrent(attempt)) return;
+        setWalletNetwork(connection.network.passphrase);
+        const mismatch = detectNetworkMismatch(
+          connection.network.passphrase,
+          activeConfig.passphrase,
+          {
+            targetNetwork: activeConfig.name,
+            walletNetwork: connection.network.name,
+          },
+        );
         if (mismatch) {
           // The session stays unconnected on purpose. A wallet on another
           // network can be *read* with, but a signature it produces is for a
@@ -627,6 +818,7 @@ export function GuardProvider({
           network: connection.network.name,
         });
       } catch (error) {
+        if (!sessionGuardRef.current.isCurrent(attempt)) return;
         connectorRef.current = null;
         setWallet(null);
         setWalletError(
@@ -637,10 +829,12 @@ export function GuardProvider({
               : String(error),
         );
       } finally {
-        setConnecting(false);
+        // A stale attempt must not clear the spinner of the attempt that owns
+        // the session now.
+        if (sessionGuardRef.current.isCurrent(attempt)) setConnecting(false);
       }
     },
-    [providerId, scope],
+    [providerId, scope, activeConfig.passphrase, activeConfig.name],
   );
 
   /**
@@ -654,8 +848,8 @@ export function GuardProvider({
     const api = await loadFreighterNetworkApi(scope.freighterLoader);
     const outcome = await requestFreighterNetworkSwitch({
       api,
-      targetPassphrase: NETWORK.passphrase,
-      targetNetwork: NETWORK.name,
+      targetPassphrase: activeConfig.passphrase,
+      targetNetwork: activeConfig.name,
     });
     if (outcome.kind === "switched") {
       setNetworkMismatch(null);
@@ -663,15 +857,33 @@ export function GuardProvider({
       await connect("freighter");
     }
     return outcome;
-  }, [scope, connect]);
+  }, [scope, connect, activeConfig.passphrase, activeConfig.name]);
 
   const disconnect = useCallback(() => {
+    // Invalidating first means an in-flight provider callback can no longer be
+    // adopted, however late it resolves (issue #519).
+    sessionGuardRef.current.invalidate();
     connectorRef.current = null;
+    setConnecting(false);
     setWallet(null);
     setNetworkMismatch(null);
     tabSync.broadcast("WALLET_DISCONNECTED", { guard: guardRef.current });
     memoryWiper.wipe();
   }, [tabSync]);
+
+  // Sessions expire even if no write is attempted (issue #783). The guard
+  // refuses expired tokens itself; this timer drops the visible session at the
+  // same deadline so write controls do not stay enabled past it.
+  useEffect(() => {
+    if (!wallet) return;
+    const deadline = sessionGuardRef.current.expiresAt();
+    if (deadline === null) return;
+    const delay = Math.max(0, Math.min(deadline - Date.now(), 2_147_483_647));
+    const timer = setTimeout(() => {
+      if (sessionGuardRef.current.isExpired()) disconnect();
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [wallet, disconnect]);
 
   const notifyTabs = useCallback(
     (type: TabSyncEventType, options?: { guard?: string; payload?: Record<string, unknown> }) => {
@@ -690,19 +902,16 @@ export function GuardProvider({
           "NEXT_PUBLIC_DEMO_MODE and drop ?demo=true to sign with a real wallet.",
       );
     }
-    if (!wallet) {
-      throw new Error(
-        "This console is in observer mode: no admin wallet is connected, so nothing can be signed. " +
-          "Connect the admin wallet to perform this action.",
-      );
-    }
+    // Hard enforcement, not just a disabled button: observer mode cannot obtain
+    // a signer, so no write path can reach a signing prompt without a wallet.
+    const address = assertWriteAllowed(wallet);
     // The connector that opened the session signs with it. The Freighter
     // fallback covers the silent reconnect on page load, where an address was
     // read from an already-authorized extension without a connector being built.
     const connector = connectorRef.current;
-    if (connector) return connectorSigner(connector, wallet.address, NETWORK.passphrase);
-    return freighterSigner(wallet.address, NETWORK.passphrase);
-  }, [wallet, demo]);
+    if (connector) return connectorSigner(connector, address, activeConfig.passphrase);
+    return freighterSigner(address, activeConfig.passphrase);
+  }, [wallet, demo, activeConfig.passphrase]);
 
   const refresh = useCallback(async () => {
     if (!guard) return;
@@ -723,6 +932,7 @@ export function GuardProvider({
       if (epoch !== readEpochRef.current) return;
       setSnapshot(next);
       setSnapshotError(null);
+      setLastRefresh(Date.now());
     } catch (error) {
       if (epoch !== readEpochRef.current) return;
       // A transport failure is not the guard's state: report it as a failure and
@@ -738,12 +948,33 @@ export function GuardProvider({
   // with the guard and wallet, so it reaches it through a ref rather than
   // forcing a re-subscription (and a possible missed event) on every change.
   const refreshRef = useRef(refresh);
+
+  /*
+   * A network switch invalidates every cached guard summary (issue #544).
+   *
+   * When the wallet moves to another network — into a mismatch, or back out of
+   * one — nothing read before the switch may stay on screen as if it were
+   * current: the epoch is bumped so any read still in flight is dropped, the
+   * snapshot is cleared so every panel shows its loading state, and a fresh
+   * read is started. Presentation preferences (layout, density, theme) live in
+   * their own stores and are deliberately untouched.
+   */
+  const previousWalletNetwork = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = previousWalletNetwork.current;
+    previousWalletNetwork.current = walletNetwork;
+    if (previous === null || walletNetwork === null || previous === walletNetwork) return;
+    readEpochRef.current += 1;
+    setSnapshot(null);
+    setSnapshotError(null);
+    void refreshRef.current();
+  }, [walletNetwork]);
   useEffect(() => {
     refreshRef.current = refresh;
   }, [refresh]);
 
   /**
-   * Re-run exactly one snapshot read (issue #36).
+   * Re-run exactly one snapshot read (issue #36, #386).
    *
    * Discrete reads get discrete retries: retrying `status` must not re-invoke
    * `policy`, `window` or `identity` — the operator's per-read error report
@@ -753,10 +984,18 @@ export function GuardProvider({
    * render triple: the failed read shows its error block, then a pending
    * skeleton while the re-read is in flight, then the value or the error again
    * (with the retry still available — a failing retry is not a dead end).
+   *
+   * The retry is bound to the context it started in (#386): the read epoch is
+   * captured before the network call, and a retry that resolves after the
+   * active guard or the RPC server changed is discarded whole — its result is
+   * neither merged into the snapshot nor announced, because "policy read
+   * recovered" about a guard the operator is no longer looking at is noise at
+   * best and a lie about the current view at worst.
    */
   const retryRead = useCallback(
     async (field: SnapshotField) => {
       if (!guard || retryingField !== null) return; // one in flight at a time
+      const epoch = readEpochRef.current;
       setRetryingField(field);
       try {
         const failure = (error: unknown): { ok: false; error: string } => ({
@@ -784,6 +1023,10 @@ export function GuardProvider({
               .catch(failure);
             break;
         }
+        // Discard a late response: the guard or the RPC server changed while
+        // this read was in flight, so the result belongs to a context the
+        // operator has left. Nothing is merged and nothing is announced.
+        if (epoch !== readEpochRef.current) return;
         // Merge only this field into the existing snapshot. A snapshot that has
         // been replaced wholesale (guard switch, full refresh) since the retry
         // started is left alone: the retry result is for a guard this panel may
@@ -830,7 +1073,9 @@ export function GuardProvider({
           void refreshRef.current();
           return;
         case "WALLET_DISCONNECTED":
+          sessionGuardRef.current.invalidate();
           connectorRef.current = null;
+          setConnecting(false);
           setWallet(null);
           setNetworkMismatch(null);
           return;
@@ -870,10 +1115,10 @@ export function GuardProvider({
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(() => void refresh(), SNAPSHOT_INTERVAL_MS);
-    const unregister = memoryWiper.add(() => clearInterval(timer));
+    const stop = startRefreshTimer(() => void refresh(), SNAPSHOT_INTERVAL_MS);
+    const unregister = memoryWiper.add(stop);
     return () => {
-      clearInterval(timer);
+      stop();
       unregister();
     };
   }, [refresh]);
@@ -949,6 +1194,85 @@ export function GuardProvider({
     [instances, guard, tabSync, dropFeedState, announceRegistry],
   );
 
+  /**
+   * Remove several saved guards in one reviewed write (#302).
+   *
+   * The cascade a single removal performs runs for every address that really
+   * left the registry, and the active guard moves to the first remaining one
+   * when it was among them — the same fallback a single delete takes, so a bulk
+   * cleanup never leaves the selector pointing at an address that is gone.
+   *
+   * A write that did not land leaves the selector exactly as it was and says
+   * so: the console must never display a registry that storage disagrees with.
+   */
+  const removeInstances = useCallback(
+    (targets: readonly string[]) => {
+      const result = removeSavedInstancesBulk(targets);
+      if (!result.ok) {
+        announce("The registry change could not be saved — nothing was removed", "assertive");
+        return false;
+      }
+      const removed = result.removed;
+      if (removed.length === 0) return false;
+      const removedSet = new Set(removed);
+      for (const target of removed) {
+        const entry = instances.find((instance) => instance.guard === target);
+        clearGuardScopedState(entry?.network ?? NETWORK.name, target);
+        announceRegistry("remove", target);
+      }
+      setInstances(result.instances);
+      if (removedSet.has(guard)) {
+        const fallback = result.instances[0]?.guard ?? defaultGuard();
+        readEpochRef.current += 1;
+        setGuard(fallback);
+        setSnapshot(null);
+        setSnapshotError(null);
+        setBuffer(emptyStreamBuffer());
+        setRangeLabel(null);
+        dropFeedState();
+        tabSync.broadcast("GUARD_CHANGED", { guard: fallback });
+      }
+      return true;
+    },
+    [instances, guard, tabSync, dropFeedState, announceRegistry],
+  );
+
+  /**
+   * Merge a cleanup's backup into the stored registry — its one-step undo.
+   *
+   * Entries the cleanup removed come back (and are announced, so another tab
+   * re-reads), and the operator returns to the account they were on when the
+   * backup was taken if the cleanup had moved them off it.
+   */
+  const restoreRegistry = useCallback(
+    (backup: RegistryBackup) => {
+      const result = restoreRegistryBackup(backup);
+      if (!result.ok) {
+        announce(result.error ?? "The previous registry could not be restored.", "assertive");
+        return;
+      }
+      const cameBack = backup.entries.filter(
+        (entry) => !instances.some((instance) => instance.guard === entry.guard),
+      );
+      for (const entry of cameBack) announceRegistry("add", entry.guard);
+      setInstances(result.instances);
+      const active = backup.activeGuard;
+      if (active !== "" && active !== guard) {
+        if (!result.instances.some((instance) => instance.guard === active)) return;
+        readEpochRef.current += 1;
+        setGuard(active);
+        setSnapshot(null);
+        setSnapshotError(null);
+        setBuffer(emptyStreamBuffer());
+        setRangeLabel(null);
+        dropFeedState();
+        tabSync.broadcast("GUARD_CHANGED", { guard: active });
+      }
+      announce("Restored the registry as it was before the cleanup");
+    },
+    [instances, guard, tabSync, dropFeedState, announceRegistry],
+  );
+
   const renameInstance = useCallback(
     (target: string, label: string) => {
       setInstances(renameSavedInstance(target, label));
@@ -1017,6 +1341,7 @@ export function GuardProvider({
       const supervisor = multiFeedRef.current;
       supervisor?.sync(feedSources);
       const capped = supervisor?.dropped() ?? [];
+      setPoll(INITIAL_POLL);
       setFeed((current) => ({
         ...current,
         watching: true,
@@ -1024,6 +1349,7 @@ export function GuardProvider({
         guards: supervisor?.guards() ?? [],
         capped: capped.length,
         cappedLabels: capped.map((source) => source.label),
+        failures: [],
       }));
       return;
     }
@@ -1036,6 +1362,7 @@ export function GuardProvider({
     // cannot keep running behind a "not watching" header.
     multiFeedRef.current?.stopAll();
     multiFeedRef.current = null;
+    setPoll(INITIAL_POLL);
     setFeed((current) => ({
       ...current,
       watching: false,
@@ -1043,8 +1370,54 @@ export function GuardProvider({
       capped: 0,
       cappedLabels: [],
       gaps: [],
+      failures: [],
     }));
   }, []);
+
+  /**
+   * Choose, or un-choose, one guard for a tailed slot (#310).
+   *
+   * The change is persisted to this network's bucket and reconciled at once, so
+   * picking a guard starts its listener without waiting for the next poll and
+   * dropping one stops it — the supervisor's `sync()` is the only place listeners
+   * are created or stopped, so a toggle cannot leak a listener in either
+   * direction. A storage rejection (private mode, quota) is not announced as a
+   * failure: the choice holds for this session, which is the truth.
+   */
+  const toggleTailedGuard = useCallback(
+    (target: string) => {
+      const next = tailSelection.includes(target)
+        ? tailSelection.filter((entry) => entry !== target)
+        : [...tailSelection, target];
+      const pinned = prunePinned(
+        next,
+        instances.map((instance) => ({
+          guard: instance.guard,
+          label: instance.label,
+        })),
+      );
+      setTailSelection(pinned);
+      saveTailSelection(pinned);
+      const supervisor = multiFeedRef.current;
+      if (supervisor && feed.watching) {
+        const registry: FeedSource[] = instances.map((instance) => ({
+          guard: instance.guard,
+          label: instance.label,
+        }));
+        supervisor.sync(
+          planTailSources({ registry, active: guard, pinned, cap: FEED_GUARD_CAP }).ordered,
+        );
+        const capped = supervisor.dropped();
+        setFeed((current) => ({
+          ...current,
+          guards: supervisor.guards(),
+          capped: capped.length,
+          cappedLabels: capped.map((source) => source.label),
+        }));
+      }
+    },
+    [tailSelection, instances, feed.watching, guard],
+  );
 
   // Keep the running listeners aligned with the registry while watching (#23).
   // This is what starts a listener for a newly added guard and stops one whose
@@ -1085,6 +1458,10 @@ export function GuardProvider({
               range.toUnixSecs === null ? "now" : new Date(range.toUnixSecs * 1000).toLocaleString()
             }`
           : RANGE_PRESET_LABELS[preset];
+      // #309: remember the *bounds*, not just the caption. An export preview has
+      // to state the range it applied, and "last 24 hours" is a label whose
+      // endpoint moves with the clock — the resolved range is the checkable value.
+      setExportRange(range);
       if (demo) {
         const from = range.fromUnixSecs ?? 0;
         const to = range.toUnixSecs ?? Number.MAX_SAFE_INTEGER;
@@ -1147,6 +1524,154 @@ export function GuardProvider({
     setIdleTimeoutMs(valueMs);
   }, []);
 
+  /**
+   * Re-evaluate liveness on a clock, not only on poll results (#311).
+   *
+   * This is the part the issue would silently defeat if it were skipped: an
+   * `overdue` feed is defined by a poll that *did not happen*, so a health reading
+   * that only recomputed on a poll could never reach that state — the very
+   * condition it exists to report would be the one that stops it from being
+   * evaluated. A stopped clock advances anyway.
+   */
+  const [healthNowMs, setHealthNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!feed.watching) return;
+    const timer = setInterval(() => setHealthNowMs(Date.now()), FEED_INTERVAL_MS);
+    const unregister = memoryWiper.add(() => clearInterval(timer));
+    return () => {
+      clearInterval(timer);
+      unregister();
+    };
+  }, [feed.watching]);
+
+  const health = useMemo<PollHealth>(() => {
+    if (!feed.watching && poll.lastSuccessAt === null && poll.lastFailureAt === null) {
+      return POLL_OFF;
+    }
+    return pollHealth({
+      ...poll,
+      watching: feed.watching,
+      nowMs: healthNowMs,
+      intervalMs: FEED_INTERVAL_MS,
+    });
+  }, [feed.watching, poll, healthNowMs]);
+
+  /**
+   * One round of the tail: ask every tailed guard once, then apply the page.
+   *
+   * Extracted from the interval effect because a manual refresh has to be *this
+   * round* (#488), not a second implementation of it — the cursor advance, the
+   * gap memory and the health stamps are written here and nowhere else, so a
+   * refresh cannot drift from what the schedule would have done. Returns the
+   * page it applied, or null when there was no watch left to apply it to.
+   */
+  const runFeedRound = useCallback(async (): Promise<FeedPollResult | null> => {
+    // Identity-check on every round: the supervisor holds one listener per tailed
+    // guard, and it is reconciled against the registry rather than pinned to
+    // whichever guard the loop was born with. A feed added mid-watch is primed
+    // for recent history so the operator arrives with context rather than a
+    // blank page (see FEED_SWITCH_HISTORY_LEDGERS).
+    const supervisor = multiFeedRef.current;
+    if (!supervisor) return null;
+    const attemptedAt = new Date().toISOString();
+    setPoll((current) => ({ ...current, polling: true, lastAttemptAt: attemptedAt }));
+    try {
+      const page = await supervisor.pollAll();
+      if (!watchActiveRef.current) return null;
+      if (page.latestLedger !== null) {
+        knownLedgerRef.current = Math.max(knownLedgerRef.current ?? 0, page.latestLedger);
+      }
+      pushEvents(page.events as TelemetryEvent[]);
+      // One guard failing to poll is reported on its own line and does not blank
+      // the guards that answered (#488). Every failure is listed, because naming
+      // only the first left an operator fixing one guard while three more stayed
+      // silent.
+      const failures = feedGuardFailures(page.watch);
+      const anyAnswered = page.watch.some((entry) => entry.ok);
+      const completedAt = new Date().toISOString();
+      setFeed((current) => ({
+        ...current,
+        latestLedger: page.latestLedger ?? current.latestLedger,
+        // An *attempt* stamp. #311: it is not a success claim, which is why the
+        // success stamp below is a separate field with its own writer.
+        lastPolledAt: completedAt,
+        guards: supervisor.guards(),
+        gaps: feedGapNotices(page.watch),
+        failures,
+        // `error` is reserved for a round that failed before it could be
+        // attributed to a guard at all. A per-guard failure has its own block, and
+        // filling both would let one line claim two different things.
+        error: null,
+      }));
+      setPoll((current) => ({
+        polling: false,
+        lastAttemptAt: completedAt,
+        // A round that returned is a live poll even when it carried nothing:
+        // an empty page from a quiet guard must advance the success stamp and
+        // leave the event count at zero, which is the pairing the panel reads
+        // as "alive, nothing happened" rather than "broken".
+        lastSuccessAt: completedAt,
+        // Only a round where *no* guard answered counts as a poll failure. A
+        // partial failure keeps the feed healthy and shows its own error line,
+        // because "three of five guards answered" is not a dead endpoint.
+        lastFailureAt: anyAnswered ? current.lastFailureAt : completedAt,
+        error: failures.length > 0 ? `${failures[0]!.label}: ${failures[0]!.error}` : null,
+        eventsInLastRound: page.events.length,
+      }));
+      return page;
+    } catch (error) {
+      if (!watchActiveRef.current) return null;
+      const failedAt = new Date().toISOString();
+      const message = error instanceof Error ? error.message : String(error);
+      setFeed((current) => ({
+        ...current,
+        error: message,
+        lastPolledAt: failedAt,
+        failures: [],
+      }));
+      // The success stamp is left exactly where it was: a failed round cannot
+      // make the feed look recently-healthy, and a later success has to be able
+      // to overtake this failure — which is the recovery the issue asks to show.
+      setPoll((current) => ({
+        ...current,
+        polling: false,
+        lastAttemptAt: failedAt,
+        lastFailureAt: failedAt,
+        error: message,
+      }));
+      return null;
+    }
+  }, [pushEvents]);
+
+  /**
+   * Re-read the current window now, without discarding the cursor (#488).
+   *
+   * This is the same round the schedule runs, requested early, and it goes
+   * through the same gate: pressing it during a round that is still in flight
+   * adds no request, it adds a remembered one that the in-flight round serves as
+   * its successor. Nothing is cleared — the cursor is what makes "the current
+   * window" mean the same thing it did five seconds ago, and dropping it would
+   * re-fetch history the operator already has.
+   *
+   * Returns null when no poll was made, which is either of two honest answers:
+   * nothing is being watched (a stopped tail or a historical range), or the
+   * watch ended while the round was in flight. `Clear buffer` and Stop/Start stay
+   * separate controls with separate meanings; this adds neither.
+   */
+  const refreshFeed = useCallback(async (): Promise<FeedRefreshOutcome | null> => {
+    const gate = pollGateRef.current;
+    if (!gate) return null;
+    const outcome = await pollRound(gate, runFeedRound);
+    if (gate.isClosed()) return null;
+    if (!outcome.coalesced && outcome.value === null) return null;
+    return {
+      coalesced: outcome.coalesced,
+      rounds: outcome.rounds,
+      events: outcome.value?.events.length ?? 0,
+      failedGuards: feedGuardFailures(outcome.value?.watch ?? []).length,
+    };
+  }, [runFeedRound]);
+
   useEffect(() => {
     if (!feed.watching) return;
 
@@ -1168,6 +1693,9 @@ export function GuardProvider({
           lastPolledAt: new Date().toISOString(),
           error: null,
         }));
+        // `poll` is deliberately left alone: demo mode makes no RPC round, so the
+        // health reading stays `pending` rather than claiming a poll succeeded.
+        // Fixture rows are already labelled as fixtures elsewhere on the panel.
       };
       const demoTimer = setInterval(emit, POLLING.demoEventMs);
       const unregister = memoryWiper.add(() => clearInterval(demoTimer));
@@ -1178,55 +1706,31 @@ export function GuardProvider({
       };
     }
 
-    let cancelled = false;
-    const tick = async () => {
-      // Identity-check on every tick: the supervisor holds one listener per tailed
-      // guard, and it is reconciled against the registry rather than pinned to
-      // whichever guard the loop was born with. A feed added mid-watch is primed
-      // for recent history so the operator arrives with context rather than a
-      // blank page (see FEED_SWITCH_HISTORY_LEDGERS).
-      const supervisor = multiFeedRef.current;
-      if (!supervisor) return;
-      try {
-        const page = await supervisor.pollAll();
-        if (cancelled) return;
-        if (page.latestLedger !== null) {
-          knownLedgerRef.current = Math.max(knownLedgerRef.current ?? 0, page.latestLedger);
-        }
-        pushEvents(page.events as TelemetryEvent[]);
-        // One guard failing to poll is reported on its own line and does not
-        // blank the guards that answered. `error` carries the first failure so
-        // the panel still has a headline to show.
-        const failed = page.watch.find((entry) => !entry.ok);
-        setFeed((current) => ({
-          ...current,
-          latestLedger: page.latestLedger ?? current.latestLedger,
-          lastPolledAt: new Date().toISOString(),
-          guards: supervisor.guards(),
-          gaps: feedGapNotices(page.watch),
-          error: failed ? `${failed.label}: ${failed.error}` : null,
-        }));
-      } catch (error) {
-        if (cancelled) return;
-        setFeed((current) => ({
-          ...current,
-          error: error instanceof Error ? error.message : String(error),
-          lastPolledAt: new Date().toISOString(),
-        }));
-      }
+    // The gate is owned by the watch, not by the module: a refresh pressed after
+    // this effect has been cleaned up must not start a round against a table that
+    // is gone, and closing it here is what makes that true.
+    const gate = createPollGate();
+    pollGateRef.current = gate;
+    watchActiveRef.current = true;
+
+    // The interval and the refresh button both ask for a round through the same
+    // gate (#488), so a slow round cannot be joined by a second one: the extra
+    // request is remembered and served as the in-flight round's successor.
+    const tick = () => void pollRound(gate, runFeedRound);
+    tick();
+    const timer = setInterval(tick, FEED_INTERVAL_MS);
+    const endWatch = () => {
+      watchActiveRef.current = false;
+      gate.close();
+      pollGateRef.current = null;
+      clearInterval(timer);
     };
-    void tick();
-    const timer = setInterval(() => void tick(), FEED_INTERVAL_MS);
-    const unregister = memoryWiper.add(() => {
-      cancelled = true;
-      clearInterval(timer);
-    });
+    const unregister = memoryWiper.add(endWatch);
     return () => {
-      cancelled = true;
-      clearInterval(timer);
+      endWatch();
       unregister();
     };
-  }, [feed.watching, pushEvents, demo]);
+  }, [feed.watching, runFeedRound, demo]);
 
   // Built from primitives so a live batch — which replaces `buffer` but leaves
   // these unchanged — does not change the context value's identity.
@@ -1260,23 +1764,29 @@ export function GuardProvider({
       selectGuard,
       addInstance,
       removeInstance,
+      removeInstances,
+      restoreRegistry,
       renameInstance,
       snapshot,
+      lastRefresh,
       snapshotError,
       refreshing,
       refresh,
       retryRead,
       retryingField,
-      feed,
+      feed: { ...feed, health, refresh: refreshFeed },
       stream,
       pauseStream,
       resumeStream,
       startWatching,
       stopWatching,
+      tailSelection,
+      toggleTailedGuard,
       clearEvents,
       pushEvents,
       queryRange,
       rangeLabel,
+      exportRange,
       notifyTabs,
       session: {
         state: idleState,
@@ -1293,6 +1803,7 @@ export function GuardProvider({
       connect,
       disconnect,
       signer,
+      lastRefresh,
       providerId,
       availableProviders,
       networkMismatch,
@@ -1303,6 +1814,8 @@ export function GuardProvider({
       selectGuard,
       addInstance,
       removeInstance,
+      removeInstances,
+      restoreRegistry,
       renameInstance,
       snapshot,
       snapshotError,
@@ -1311,15 +1824,20 @@ export function GuardProvider({
       retryRead,
       retryingField,
       feed,
+      health,
+      refreshFeed,
       stream,
       pauseStream,
       resumeStream,
       startWatching,
       stopWatching,
+      tailSelection,
+      toggleTailedGuard,
       clearEvents,
       pushEvents,
       queryRange,
       rangeLabel,
+      exportRange,
       notifyTabs,
       idleState,
       idleTimeoutMs,

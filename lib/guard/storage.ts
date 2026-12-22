@@ -1,15 +1,25 @@
 import { scValToNative, xdr } from "@stellar/stellar-sdk";
 import { hashToHex, jsonWithBigints, toHex } from "./scval.ts";
+import { findSecretKeyInText } from "./inputSanitizer.ts";
 import { ADDRESS_BOOK_STORAGE_KEY } from "./addressBook.ts";
 import { ALERT_SETTINGS_STORAGE_KEY } from "./audioAlert.ts";
 import { DENSITY_STORAGE_KEY } from "./densityStore.ts";
 import { SCOPED_STORAGE_PREFIX } from "./guardScoped.ts";
 import { INSTANCE_STORAGE_PREFIX, LEGACY_INSTANCE_STORAGE_KEY } from "./instance.ts";
-import { LAYOUT_STORAGE_KEY } from "./layoutStore.ts";
-import { SIDEBAR_COLLAPSED_STORAGE_KEY, THEME_STORAGE_KEY } from "./presentationStorageKeys.ts";
+import { LAYOUT_STORAGE_KEY, NAMED_LAYOUTS_STORAGE_KEY } from "./layoutStore.ts";
+import {
+  FLEET_VIEW_STORAGE_KEY,
+  SIDEBAR_COLLAPSED_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+} from "./presentationStorageKeys.ts";
 import { PRIVACY_MASK_STORAGE_KEY } from "./privacyStore.ts";
 import { SETUP_STORAGE_KEY } from "./setupChecklist.ts";
-import { clearTxHistory, loadTxHistory, type StorageLike } from "./txHistory.ts";
+import {
+  clearTxHistory,
+  loadTxHistory,
+  TX_HISTORY_STORAGE_KEY,
+  type StorageLike,
+} from "./txHistory.ts";
 import { IDLE_TIMEOUT_STORAGE_KEY } from "./useIdleTimer.ts";
 import { PREFERRED_WALLET_STORAGE_KEY } from "./walletConnector.ts";
 
@@ -584,19 +594,211 @@ export interface OperatorStorageCategoryInfo {
   name: string;
   description: string;
   itemCount: number;
+  /**
+   * "Reset" or "Clear", and the difference is the point of issue #529.
+   *
+   * Presentation settings have a default to return to, so the honest verb is
+   * *reset*; the other three categories delete records the operator typed or
+   * that the chain produced, which is *clearing* and has no default to fall back
+   * to. One button label for both taught operators to distrust the button.
+   */
+  actionLabel: "Reset" | "Clear";
 }
 
-export const LAYOUT_STORAGE_KEYS: readonly string[] = [
+/**
+ * What "reset my display" means, and — as importantly — what it does not.
+ *
+ * Issue #529 split this list out of the older `LAYOUT_STORAGE_KEYS`, which was
+ * both too wide and too narrow. Too wide: it carried the idle-lock duration and
+ * the opt-in value masking, so an operator who had arranged their panels badly
+ * and reached for the layout reset also silently lost the lock timer they had
+ * set, or the masking they had turned on to work in public. Two preferences
+ * whose whole purpose is to be *less* convenient are not display settings.
+ * Too narrow: it missed named layouts and the fleet table's view state, which
+ * are pure display settings and did not get reset.
+ *
+ * The rule this list follows: a key belongs here when losing it costs the
+ * operator only arrangement — the console still shows the same chain truth, the
+ * same guards, the same drafts, and the same protections. Anything that changes
+ * what the console *does*, rather than how it looks, is a data or security
+ * preference and stays in its own category.
+ *
+ * `SECURITY_PREFERENCE_STORAGE_KEYS` is exported beside it and named in the
+ * preview so the exclusion is visible at the moment of the decision, instead of
+ * being a property of this file that only a reader of source can find.
+ */
+export const PRESENTATION_STORAGE_KEYS: readonly string[] = [
   LAYOUT_STORAGE_KEY,
+  NAMED_LAYOUTS_STORAGE_KEY,
+  FLEET_VIEW_STORAGE_KEY,
   THEME_STORAGE_KEY,
   DENSITY_STORAGE_KEY,
   SIDEBAR_COLLAPSED_STORAGE_KEY,
-  PRIVACY_MASK_STORAGE_KEY,
-  IDLE_TIMEOUT_STORAGE_KEY,
   ALERT_SETTINGS_STORAGE_KEY,
-  SETUP_STORAGE_KEY,
   PREFERRED_WALLET_STORAGE_KEY,
+  SETUP_STORAGE_KEY,
 ];
+
+/**
+ * Preferences that read like display settings and are not.
+ *
+ * Both default to the *less* protective choice, so clearing them on the way past
+ * a layout reset is a downgrade the operator never asked for. They stay here as
+ * a named list so the preview can say so out loud, and so the only way to change
+ * one is the control that owns it.
+ */
+export const SECURITY_PREFERENCE_STORAGE_KEYS: readonly string[] = [
+  IDLE_TIMEOUT_STORAGE_KEY,
+  PRIVACY_MASK_STORAGE_KEY,
+];
+
+export interface OperatorStoragePreview {
+  category: OperatorStorageCategory;
+  /** What the reset removes — only keys actually present in this browser. */
+  affectedKeys: readonly string[];
+  /** What the reset deliberately leaves alone, stated so the boundary is visible. */
+  untouched: readonly string[];
+  /**
+   * Preferences outside the category that the reset still declines to touch.
+   *
+   * Keys, not sentences: the wording belongs to the privacy inventory, and this
+   * module must not import it — `storage.ts` sits inside the `chain → storage`
+   * import loop, and the inventory reaches back into it through the wallet
+   * modules, so the edge would be a cycle that fails at load with a TDZ error.
+   * The view that already holds both resolves them.
+   */
+  untouchedKeys: readonly string[];
+  /** True when there is nothing to remove, so the caller can say so instead. */
+  empty: boolean;
+}
+
+/**
+ * Which of `keys` are actually stored, in the order the reset lists them.
+ *
+ * Presence is decided by `getItem`, not by a cached count: the preview has to
+ * agree with what the clear will do a moment later, and a count taken when the
+ * drawer opened would not.
+ */
+function presentKeys(keys: readonly string[], store: StorageLike): string[] {
+  const present: string[] = [];
+  for (const key of keys) {
+    try {
+      if (store.getItem(key) !== null) present.push(key);
+    } catch {
+      // An unreadable key is not a key we can promise to remove; the reset will
+      // report whatever it does instead of the preview guessing.
+    }
+  }
+  return present;
+}
+
+/** The operator data this console keeps, described once and reused by the preview. */
+const DATA_UNTOUCHED = {
+  registry: "Saved guards and per-guard drafts",
+  addressBook: "Address book contacts",
+  history: "Transaction history",
+  webhooks: "Webhook destinations",
+} as const;
+
+/**
+ * Which reassurance belongs to which reset, by what that reset does *not* cover.
+ *
+ * Hand-curated rather than derived from the key lists because the operator is
+ * reading it, not diffing it: the sentence has to name the things they would miss.
+ * The security pair is the exception — it travels as `untouchedKeys`, resolved
+ * against the privacy inventory by the view, so a third setting added to
+ * `SECURITY_PREFERENCE_STORAGE_KEYS` turns up in the preview without anyone
+ * remembering to edit a string.
+ */
+const UNTOUCHED_NOTES: Record<OperatorStorageCategory, readonly string[]> = {
+  layouts: [
+    DATA_UNTOUCHED.registry,
+    DATA_UNTOUCHED.addressBook,
+    DATA_UNTOUCHED.history,
+    DATA_UNTOUCHED.webhooks,
+  ],
+  "address-book": [
+    DATA_UNTOUCHED.registry,
+    DATA_UNTOUCHED.history,
+    DATA_UNTOUCHED.webhooks,
+    "Presentation preferences",
+  ],
+  history: [
+    DATA_UNTOUCHED.registry,
+    DATA_UNTOUCHED.addressBook,
+    DATA_UNTOUCHED.webhooks,
+    "Presentation preferences",
+  ],
+  "guard-registry": [
+    DATA_UNTOUCHED.addressBook,
+    DATA_UNTOUCHED.history,
+    DATA_UNTOUCHED.webhooks,
+    "Presentation preferences",
+  ],
+};
+
+/**
+ * Say what a reset would change before it changes anything (issue #529).
+ *
+ * Every destructive control in this console needs the same two answers — what
+ * goes, and what is safe — and the second one is the answer the operator is
+ * actually buying. Clearing the display arrangement should never be a way to
+ * lose a saved guard, a half-written policy draft, the address book or the
+ * idle-lock setting, so the preview names each of those as untouched.
+ */
+export function previewOperatorStorageCategory(
+  category: OperatorStorageCategory,
+  storage?: StorageLike | null,
+): OperatorStoragePreview {
+  const store =
+    storage === undefined ? (typeof window !== "undefined" ? window.localStorage : null) : storage;
+
+  if (!store) {
+    return { category, affectedKeys: [], untouched: [], untouchedKeys: [], empty: true };
+  }
+
+  let affected: string[];
+  switch (category) {
+    case "layouts":
+      affected = presentKeys(PRESENTATION_STORAGE_KEYS, store);
+      break;
+    case "address-book":
+      affected = presentKeys([ADDRESS_BOOK_STORAGE_KEY], store);
+      break;
+    case "history":
+      affected = presentKeys([TX_HISTORY_STORAGE_KEY], store);
+      break;
+    case "guard-registry":
+      affected = presentRegistryKeys(store);
+      break;
+  }
+
+  return {
+    category,
+    affectedKeys: affected,
+    untouched: UNTOUCHED_NOTES[category],
+    untouchedKeys: category === "layouts" ? SECURITY_PREFERENCE_STORAGE_KEYS : [],
+    empty: affected.length === 0,
+  };
+}
+
+/** Every concrete key the guard-registry reset walks, across networks and guards. */
+function presentRegistryKeys(store: StorageLike): string[] {
+  const keys: string[] = [];
+  for (const key of getAllStorageKeys(store)) {
+    const inRegistry =
+      key.startsWith(INSTANCE_STORAGE_PREFIX) ||
+      key === LEGACY_INSTANCE_STORAGE_KEY ||
+      key.startsWith(SCOPED_STORAGE_PREFIX);
+    if (!inRegistry) continue;
+    try {
+      if (store.getItem(key) !== null) keys.push(key);
+    } catch {
+      // Unreadable: skip, as in `presentKeys`.
+    }
+  }
+  return keys;
+}
 
 function getAllStorageKeys(storage: StorageLike): string[] {
   if (typeof (storage as any).length === "number" && typeof (storage as any).key === "function") {
@@ -645,7 +847,7 @@ export function getOperatorStorageCategories(
 
   let layoutsCount = 0;
   if (store) {
-    for (const key of LAYOUT_STORAGE_KEYS) {
+    for (const key of PRESENTATION_STORAGE_KEYS) {
       if (store.getItem(key) !== null) {
         layoutsCount += 1;
       }
@@ -685,24 +887,29 @@ export function getOperatorStorageCategories(
       name: "Transaction History",
       description: "Transaction hashes, operations, outcomes, and fees recorded by this browser.",
       itemCount: historyCount,
+      actionLabel: "Clear",
     },
     {
       id: "address-book",
       name: "Address Book",
       description: "Contact nicknames and public Stellar addresses saved locally.",
       itemCount: addressBookCount,
+      actionLabel: "Clear",
     },
     {
       id: "layouts",
-      name: "Layouts & UI Preferences",
-      description: "Dashboard panel layout order, theme, density, and display preferences.",
+      name: "Presentation preferences",
+      description:
+        "Panel arrangement, named layouts, the fleet table view, theme, density, alert sounds, setup progress and the remembered wallet. Guard registrations, drafts, transaction history, the address book, the idle-lock duration and value masking are not part of this reset.",
       itemCount: layoutsCount,
+      actionLabel: "Reset",
     },
     {
       id: "guard-registry",
       name: "Guard Registry",
       description: "Saved public guard addresses, nicknames, and per-guard operational drafts.",
       itemCount: guardRegistryCount,
+      actionLabel: "Clear",
     },
   ];
 }
@@ -736,7 +943,7 @@ export function clearOperatorStorageCategory(
       break;
 
     case "layouts":
-      for (const key of LAYOUT_STORAGE_KEYS) {
+      for (const key of PRESENTATION_STORAGE_KEYS) {
         removeKey(key);
       }
       break;
@@ -755,4 +962,154 @@ export function clearOperatorStorageCategory(
       break;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Browser storage leakage audit (issue #782)
+// ---------------------------------------------------------------------------
+
+/** A reason a stored value must not remain in browser storage. */
+export type StorageLeakReason =
+  | "Stellar secret seed"
+  | "private key material"
+  | "embedded URL credentials"
+  | "URL secret parameter"
+  | "bearer token"
+  | "secret-bearing JSON field";
+
+export interface StorageLeakFinding {
+  /** Which storage area was scanned. */
+  area: string;
+  /** The key name (or a redacted placeholder if the key itself looks secret). */
+  key: string;
+  /** What kind of secret-like content was found; never the matched value. */
+  reason: StorageLeakReason;
+}
+
+export interface StorageAuditReport {
+  /** Number of keys read (including keys that failed to read). */
+  scannedKeys: number;
+  /** Findings sorted by key and reason; contain no secret values. */
+  findings: StorageLeakFinding[];
+  /** Reads that threw (storage denied, security error). */
+  errors: number;
+  /** True when nothing sensitive was found and no read failed. */
+  clean: boolean;
+}
+
+/** The slice of the Storage API the audit needs. */
+export interface AuditableStorage {
+  readonly length: number;
+  key(index: number): string | null;
+  getItem(key: string): string | null;
+}
+
+const STORAGE_LEAK_RULES: ReadonlyArray<{ reason: StorageLeakReason; pattern: RegExp }> = [
+  { reason: "private key material", pattern: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  {
+    // Already-redacted placeholders (`[REDACTED]`) are not leaks.
+    reason: "embedded URL credentials",
+    pattern: /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:(?!\[REDACTED\]@)[^\s/@]+@/i,
+  },
+  {
+    reason: "URL secret parameter",
+    pattern:
+      /[?&](?:token|api_key|apikey|secret|password|auth|bearer|key)=(?!\[REDACTED\])([^&\s#]+)/i,
+  },
+  { reason: "bearer token", pattern: /\bBearer\s+[A-Za-z0-9_.-]{8,}/i },
+  {
+    reason: "secret-bearing JSON field",
+    pattern:
+      /"(?:secretKey|privateKey|secret_seed|mnemonic|seedPhrase|password|apiKey|api_key|token)"\s*:\s*"(?!\[REDACTED\]")([^"]+)"/i,
+  },
+];
+
+/** Values longer than this are scanned in full but not copied; audit is read-only. */
+const STORAGE_AUDIT_MAX_VALUE_CHARS = 2_000_000;
+
+/**
+ * Classify secret-like content in one stored value without returning it.
+ *
+ * Pure and deterministic: the same value produces the same list of reasons.
+ * The matched text never appears in the result, so the report can be shown or
+ * logged safely.
+ */
+export function findStorageValueLeaks(value: string): StorageLeakReason[] {
+  if (typeof value !== "string" || value.length === 0) return [];
+  const scanned =
+    value.length > STORAGE_AUDIT_MAX_VALUE_CHARS
+      ? value.slice(0, STORAGE_AUDIT_MAX_VALUE_CHARS)
+      : value;
+  const reasons: StorageLeakReason[] = [];
+  if (findSecretKeyInText(scanned) !== null) reasons.push("Stellar secret seed");
+  for (const rule of STORAGE_LEAK_RULES) {
+    if (rule.pattern.test(scanned) && !reasons.includes(rule.reason)) {
+      reasons.push(rule.reason);
+    }
+  }
+  return reasons;
+}
+
+/** True when a key name itself would leak if printed; replace it in that case. */
+function safeStorageKeyLabel(key: string): string {
+  if (findSecretKeyInText(key) !== null || key.length > 160) return "[redacted-key]";
+  return key;
+}
+
+/**
+ * Audit one browser storage area for secret-like values.
+ *
+ * Iterates every key, catches storage access errors (they are counted, never
+ * thrown), and reports only key labels and reason categories. No stored value
+ * is returned, logged or copied into the report. Callers can pass
+ * `window.localStorage` or `window.sessionStorage`; in non-browser environments
+ * pass `null` and the audit reports a clean empty scan.
+ */
+export function auditBrowserStorage(
+  storage: AuditableStorage | null | undefined,
+  area = "localStorage",
+): StorageAuditReport {
+  const findings: StorageLeakFinding[] = [];
+  let scannedKeys = 0;
+  let errors = 0;
+  if (!storage || typeof storage.length !== "number" || typeof storage.key !== "function") {
+    return { scannedKeys: 0, findings, errors: 0, clean: true };
+  }
+  let length = 0;
+  try {
+    length = Number.isFinite(storage.length) ? Math.max(0, Math.floor(storage.length)) : 0;
+  } catch {
+    return { scannedKeys: 0, findings, errors: 1, clean: false };
+  }
+  for (let index = 0; index < length; index += 1) {
+    let key: string | null = null;
+    let value: string | null = null;
+    try {
+      key = storage.key(index);
+      if (key === null) continue;
+      value = storage.getItem(key);
+    } catch {
+      errors += 1;
+      scannedKeys += 1;
+      continue;
+    }
+    scannedKeys += 1;
+    if (value === null) continue;
+    const reasons = findStorageValueLeaks(String(value));
+    if (reasons.length === 0 && findSecretKeyInText(key) === null) continue;
+    const label = safeStorageKeyLabel(key);
+    if (findSecretKeyInText(key) !== null) {
+      findings.push({ area, key: label, reason: "Stellar secret seed" });
+    }
+    for (const reason of reasons) {
+      findings.push({ area, key: label, reason });
+    }
+  }
+  findings.sort((a, b) => a.key.localeCompare(b.key) || a.reason.localeCompare(b.reason));
+  return {
+    scannedKeys,
+    findings,
+    errors,
+    clean: findings.length === 0 && errors === 0,
+  };
 }

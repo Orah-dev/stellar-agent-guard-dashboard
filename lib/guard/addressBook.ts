@@ -23,9 +23,16 @@
  *
  * Nothing here touches chain state: the book is local convenience data, never a
  * substitute for a live read.
+ *
+ * Labels additionally follow the label policy in `inputSanitizer.ts` (issue
+ * #384): whitespace is normalized (below), while invisible and control
+ * characters are refused with a field-level error — typed saves, imported
+ * records and previously stored entries all run through the same screen, so a
+ * deceptive label can enter the book by no route.
  */
 
 import { Address } from "@stellar/stellar-sdk";
+import { validateLabel } from "./inputSanitizer.ts";
 import {
   decodeVersionedRecord,
   encodeVersionedRecord,
@@ -161,6 +168,32 @@ export function suggestedAlias(base: string, contacts: readonly Contact[]): stri
 
 const listeners = new Set<() => void>();
 
+/**
+ * Lookup cache (#768). `lookupLabel` is called while rendering every address
+ * in the console, and previously re-read and re-parsed the whole book from
+ * storage on each call. The cache is keyed by the storage object and
+ * validated against the raw stored string, so any add, edit, delete, import or
+ * direct storage write is seen on the next lookup without an explicit bust.
+ */
+interface LookupCacheEntry {
+  raw: string | null;
+  labels: Map<string, string>;
+}
+
+let lookupCache = new WeakMap<StorageLike, LookupCacheEntry>();
+let lookupStats = { hits: 0, misses: 0 };
+
+/** Reset the lookup cache and hit/miss counters. For tests. */
+export function resetAddressBookLookupCacheForTest(): void {
+  lookupCache = new WeakMap<StorageLike, LookupCacheEntry>();
+  lookupStats = { hits: 0, misses: 0 };
+}
+
+/** Lookup cache counters. For tests and diagnostics. */
+export function addressBookLookupStatsForTest(): { hits: number; misses: number } {
+  return { ...lookupStats };
+}
+
 /** Watch for contact changes made anywhere in this tab (add, edit, delete, import). */
 export function subscribeAddressBook(listener: () => void): () => void {
   listeners.add(listener);
@@ -180,7 +213,11 @@ function isContact(value: unknown): value is Contact {
     typeof entry.address === "string" &&
     typeof entry.label === "string" &&
     isValidAddress(entry.address) &&
-    normalizeAlias(entry.label) !== ""
+    normalizeAlias(entry.label) !== "" &&
+    // An entry that predates the label policy (or arrived in storage from a
+    // hand-edited payload) is dropped rather than re-admitted: loading is a
+    // save path too.
+    validateLabel(entry.label).ok
   );
 }
 
@@ -291,12 +328,17 @@ export function saveContact(
   storage: StorageLike | null = defaultStorage(),
 ): SaveContactResult {
   const address = input.address.trim();
-  const label = normalizeAlias(input.label);
   if (!isValidAddress(address)) {
     throw new Error(
       `"${address || "(empty)"}" is not a valid Stellar address (a G… or C… account).`,
     );
   }
+  // Screened on the raw input, before normalization: a label the policy
+  // refuses throws with its field-level message rather than being silently
+  // rewritten into something the operator did not type.
+  const labelCheck = validateLabel(input.label);
+  if (!labelCheck.ok) throw new Error(labelCheck.error);
+  const label = normalizeAlias(input.label);
   if (label === "") {
     throw new Error("A contact needs a label.");
   }
@@ -421,10 +463,25 @@ export function lookupLabel(
   storage: StorageLike | null = defaultStorage(),
 ): string | null {
   const trimmed = address.trim();
-  if (trimmed === "") return null;
-  return (
-    loadAddressBook(storage).find((contact) => sameAddress(contact.address, trimmed))?.label ?? null
-  );
+  if (trimmed === "" || storage === null) return null;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(ADDRESS_BOOK_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  const cached = lookupCache.get(storage);
+  if (cached && cached.raw === raw) {
+    lookupStats.hits += 1;
+    return cached.labels.get(trimmed) ?? null;
+  }
+  lookupStats.misses += 1;
+  const labels = new Map<string, string>();
+  for (const contact of loadAddressBook(storage)) {
+    labels.set(contact.address.trim(), contact.label);
+  }
+  lookupCache.set(storage, { raw, labels });
+  return labels.get(trimmed) ?? null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -532,12 +589,19 @@ function parseRecord(entry: unknown, index: number): ParsedRecord | { error: str
   }
   const value = entry as Record<string, unknown>;
   const address = typeof value.address === "string" ? value.address.trim() : "";
-  const label = typeof value.label === "string" ? normalizeAlias(value.label) : "";
+  const rawLabel = typeof value.label === "string" ? value.label : "";
   if (!isValidAddress(address)) {
     return {
       error: `Contact ${index + 1}: "${address || "(empty)"}" is not a valid Stellar address.`,
     };
   }
+  // The same label policy as a typed save: an imported label with invisible
+  // characters is reported record by record in the preview, never half-applied.
+  const labelCheck = validateLabel(rawLabel);
+  if (!labelCheck.ok) {
+    return { error: `Contact ${index + 1}: ${labelCheck.error}` };
+  }
+  const label = normalizeAlias(rawLabel);
   if (label === "") {
     return { error: `Contact ${index + 1}: a label is required.` };
   }
