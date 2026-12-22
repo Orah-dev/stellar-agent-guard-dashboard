@@ -72,9 +72,6 @@ export function computePolicyDiff(
 
 /**
  * A named policy configuration profile bundled with optional network and guard context.
- *
- * A profile is a reusable, local description of a policy. It is never treated as
- * installed state: comparing or importing one never mutates the on-chain policy.
  */
 export interface PolicyProfile {
   name: string;
@@ -85,8 +82,7 @@ export interface PolicyProfile {
 }
 
 /**
- * Side-by-side comparison result between two policy profiles (or a profile and
- * the installed policy).
+ * Side-by-side comparison result between two policy profiles.
  */
 export interface PolicyProfileComparison {
   left: PolicyProfile;
@@ -99,14 +95,12 @@ export interface PolicyProfileComparison {
 }
 
 /**
- * Compares two policy profiles side-by-side without applying either and without
- * RPC writes.
+ * Compares two policy profiles side-by-side without applying either and without RPC writes.
  *
  * Guarantees:
  * - Pure computation with zero side effects or RPC mutations.
  * - Highlights differences between fields.
- * - Prominently flags network mismatches when profiles target different networks.
- * - Never treats either profile as installed state.
+ * - Prominently flags network mismatches when profiles target different networks (e.g. Testnet vs Mainnet).
  */
 export function comparePolicyProfiles(
   profileA: PolicyProfile,
@@ -127,49 +121,6 @@ export function comparePolicyProfiles(
   return {
     left: profileA,
     right: profileB,
-    diff,
-    networkMismatch,
-    ...(networkMismatchWarning !== undefined ? { networkMismatchWarning } : {}),
-    hasChanges: changedEntries.length > 0,
-    changeCount: changedEntries.length,
-  };
-}
-
-/**
- * Compare a saved profile against the policy currently installed on chain.
- *
- * The installed policy is read fresh by the caller and passed in as `installed`;
- * `null` means nothing is installed (default-deny). The profile is the candidate
- * and is never treated as installed state.
- */
-export function compareProfileToInstalled(
-  profile: PolicyProfile,
-  installed: PolicyConfig | null,
-  installedNetwork?: string,
-): PolicyProfileComparison {
-  const installedProfile: PolicyProfile = {
-    name: "Installed policy",
-    ...(installedNetwork ? { network: installedNetwork } : {}),
-    config: installed ?? profile.config,
-  };
-  // When nothing is installed, every field of the profile is a change against
-  // the empty/default-deny baseline.
-  const baseline: PolicyConfig | null = installed;
-  const diff = computePolicyDiff(baseline, profile.config);
-  const changedEntries = diff.entries.filter((entry) => entry.status !== "unchanged");
-
-  const netA = profile.network?.trim() || "";
-  const netB = installedNetwork?.trim() || "";
-  const networkMismatch = Boolean(netA && netB && netA.toLowerCase() !== netB.toLowerCase());
-
-  let networkMismatchWarning: string | undefined;
-  if (networkMismatch) {
-    networkMismatchWarning = `Network mismatch detected: "${profile.name}" targets ${netA}, while the installed policy targets ${netB}. Token and contract addresses are network-specific and cannot be safely transferred between distinct networks.`;
-  }
-
-  return {
-    left: profile,
-    right: installedProfile,
     diff,
     networkMismatch,
     ...(networkMismatchWarning !== undefined ? { networkMismatchWarning } : {}),

@@ -11,13 +11,28 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { checkArtifact, deployGuard, initializeGuard, planDeploy } from "../lib/guard/guardOps.ts";
+import {
+  checkArtifact,
+  classifyDeploySteps,
+  deployGuard,
+  initializeGuard,
+  planDeploy,
+} from "../lib/guard/guardOps.ts";
 import { rememberDeployment } from "../lib/guard/setupChecklist.ts";
 import type { ArtifactCheck, DeployOutcome, DeployPlan } from "../lib/guard/guardOps.ts";
 import { deployCostBreakdown } from "../lib/guard/deployCostCalculator.ts";
-import type { InvokeResult } from "../lib/guard/submit.ts";
+import {
+  isWalletCancellation,
+  previewAuthorizationSummary,
+  type InvokeResult,
+} from "../lib/guard/submit.ts";
+import { AuthorizationSummaryBlock } from "./AuthorizationSummary.tsx";
 import { NETWORK, PHASE1_ARTIFACT } from "../lib/guard/network.ts";
-import { fetchContractWasm, verifyWasmIdentity } from "../lib/guard/chain.ts";
+import {
+  fetchContractWasm,
+  invalidateWasmIdentityCache,
+  verifyWasmIdentity,
+} from "../lib/guard/chain.ts";
 import { toHex } from "../lib/guard/scval.ts";
 import {
   validateInitFormFields,
@@ -26,15 +41,22 @@ import {
 } from "../lib/guard/initValidator.ts";
 import { useFormValidation } from "../lib/guard/useFormValidation.ts";
 import { sanitizeAddressInput } from "../lib/guard/inputSanitizer.ts";
+import { PendingActionSummary } from "./PendingActionSummary.tsx";
+import { createPendingActionSnapshot } from "../lib/guard/walletConnector.ts";
 import {
   contractAlreadyDeployed,
   createSaltAddressPredictor,
+  deployPredictionChanges,
+  deployPredictionKey,
+  deployPredictionProblem,
+  describeDeployPrediction,
   formatExpectedAttempts,
   formatSalt,
   parseSalt,
   randomSalt,
   searchVanitySalt,
   validateVanityPattern,
+  type DeployPredictionInputs,
   type SaltEncoding,
   type VanityProgress,
 } from "../lib/guard/saltGenerator.ts";
@@ -74,6 +96,145 @@ import { ErrorBlock, OutcomeList, starLink } from "./bits.tsx";
 /** Either the chain's answer about the artifact, or why there is not one. */
 type ArtifactFetch = { artifact: ArtifactCheck } | { error: string };
 
+type PredictedInspection =
+  | { address: string; state: "checking" }
+  | { address: string; state: "available" }
+  | { address: string; state: "existing"; integrity: IntegrityReport | null; error: string | null }
+  | { address: string; state: "error"; error: string };
+
+/** A thrown failure, kept with the action that produced it (#291). */
+type PanelFailure = {
+  source: "deploy" | "initialize";
+  detail: string;
+  /** True when the wallet declined the signature rather than something failing. */
+  cancelled: boolean;
+};
+
+/** How an outcome should be worded and toned (#291). */
+interface OutcomeView {
+  headline: string;
+  /** `warn` is a decision the operator made, `error` is something that went wrong. */
+  tone: "info" | "warn" | "error";
+  /** True only when nothing was broadcast, so an explicit retry is the next step. */
+  retryable: boolean;
+  /** The wallet's or the network's own words, when there are any worth showing. */
+  detail: string | null;
+}
+
+/**
+ * The deploy outcome's headline, decided from what actually reached the chain.
+ *
+ * Pure so the three cases the panel must never confuse are testable without a
+ * wallet: a decline (the operator said no — nothing was broadcast), a refusal
+ * (simulation or submission said no), and a create that landed but is not the
+ * pinned artifact. Before this, all three read as "a contract was created".
+ */
+export function deployOutcomeView(outcome: DeployOutcome): OutcomeView {
+  const progress = classifyDeploySteps(outcome.steps);
+  const partial = progress.kind !== "created" && progress.landed.length > 0;
+  switch (progress.kind) {
+    case "declined":
+      return {
+        headline: partial
+          ? "An earlier step landed, but the wallet declined the deploy before a contract was created"
+          : "Deploy declined in the wallet — nothing was broadcast",
+        tone: "warn",
+        retryable: true,
+        detail: progress.detail,
+      };
+    case "refused":
+      return {
+        headline: partial
+          ? "An earlier step landed, but the deploy was refused before the contract was created"
+          : "The deploy was refused before broadcast",
+        tone: "error",
+        retryable: false,
+        detail: progress.detail,
+      };
+    case "failed":
+      return {
+        headline: "The create transaction was included and rejected on chain",
+        tone: "error",
+        retryable: false,
+        detail: progress.detail,
+      };
+    default:
+      if (outcome.verified) {
+        return {
+          headline: "Deployed and verified against the pinned artifact",
+          tone: "info",
+          retryable: false,
+          detail: null,
+        };
+      }
+      return {
+        headline:
+          outcome.readError !== null
+            ? "A contract was created, but its bytecode could not be read back"
+            : "A contract was created, but it is NOT the pinned artifact",
+        tone: "error",
+        retryable: false,
+        detail: null,
+      };
+  }
+}
+
+/**
+ * The initialization outcome's headline (#291).
+ *
+ * A decline and an exported envelope are both "nothing was broadcast", and
+ * neither is an on-chain rejection — which is what this block used to claim
+ * about all three.
+ */
+export function initOutcomeView(result: InvokeResult): OutcomeView {
+  switch (result.kind) {
+    case "submitted":
+      return {
+        headline: "initialize landed on chain",
+        tone: "info",
+        retryable: false,
+        detail: null,
+      };
+    case "cancelled":
+      return {
+        headline: "initialize was declined in the wallet — nothing was broadcast",
+        tone: "warn",
+        retryable: true,
+        detail: result.detail,
+      };
+    case "refused":
+      return {
+        headline: "initialize was refused before broadcast",
+        tone: "error",
+        retryable: false,
+        detail: result.detail,
+      };
+    case "exported":
+      return {
+        headline: "initialize was exported for offline signing — nothing was broadcast",
+        tone: "warn",
+        retryable: false,
+        detail: result.detail ?? null,
+      };
+    case "ambiguous":
+      return {
+        headline: "initialize was broadcast and never answered",
+        tone: "error",
+        // Not retryable: something *was* broadcast. #344's rule is that a retry
+        // offer belongs only to outcomes where nothing left the browser.
+        retryable: false,
+        detail: result.detail,
+      };
+    default:
+      return {
+        headline: "initialize was broadcast and rejected on chain",
+        tone: "error",
+        retryable: false,
+        detail: result.detail,
+      };
+  }
+}
+
 // parked-until-upstream: #13
 // The multi-artifact version picker is blocked until the upstream stellar-agent-guard-contracts
 // repository lands its release-workflow and publishes its first versioned artifact, and the SDK
@@ -87,20 +248,18 @@ export function DeployPanel() {
   // that no longer matches the wallet or salt is simply not shown. Deriving
   // staleness by key avoids the synchronous clear-in-an-effect that would
   // otherwise render a plan for the wrong account for one frame.
-  const [planFor, setPlanFor] = useState<{ key: string; plan: DeployPlan } | null>(null);
+  const [planFor, setPlanFor] = useState<{
+    key: string;
+    plan: DeployPlan;
+    prediction: DeployPredictionInputs;
+    computedAt: string;
+  } | null>(null);
   const [deploying, setDeploying] = useState(false);
   const [outcome, setOutcome] = useState<DeployOutcome | null>(null);
   const [liveSteps, setLiveSteps] = useState<string[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<PanelFailure | null>(null);
   const [agentPubkey, setAgentPubkey] = useState("");
   const [initResult, setInitResult] = useState<InvokeResult | null>(null);
-  // Deploy is a write like any other: available to a connected admin, inert and
-  // self-explanatory to an observer (#101).
-  const deployControl = writeControlState(wallet, {
-    busy: deploying,
-    extraDisabled: artifact?.ok !== true,
-    label: "deploy a guard",
-  });
 
   // The salt can be typed as well as rolled. `salt` stays the bytes that will
   // actually be deployed, and the text box is only its presentation, so the
@@ -121,9 +280,7 @@ export function DeployPanel() {
   // re-renders without becoming state.
   const cancelSearch = useRef({ aborted: false });
 
-  const [collision, setCollision] = useState<{ exists: boolean; detail: string | null } | null>(
-    null,
-  );
+  const [predictedInspection, setPredictedInspection] = useState<PredictedInspection | null>(null);
 
   const [balances, setBalances] = useState<BalanceReading[] | null>(null);
   const [checkingBalance, setCheckingBalance] = useState(false);
@@ -168,6 +325,23 @@ export function DeployPanel() {
   // both rather than replacing the app underneath them (#398).
   usePwaActivity(deploying, "write");
   usePwaActivity(saltText.trim() !== "" || agentPubkey.trim() !== "", "draft");
+
+  /**
+   * What "Sign and initialize" will ask the wallet to authorize (issue #343).
+   *
+   * Read back out of a transaction built the same way the write builds its own,
+   * so the four facts on screen are the four facts in the envelope rather than a
+   * restatement of what the panel believes it is submitting. Before a deploy there
+   * is no guard to initialize, so there is nothing to show and the button stays
+   * disabled — an initialization nobody can name is not one anybody can approve.
+   */
+  const initializeTarget = outcome?.guard ?? "";
+  const initializeAuthorization = previewAuthorizationSummary({
+    contract: initializeTarget,
+    fn: "initialize",
+    admin: wallet?.address ?? "",
+    passphrase: NETWORK.passphrase,
+  });
 
   const [balance, setBalance] = useState<string | null>(null);
   useEffect(() => {
@@ -222,8 +396,19 @@ export function DeployPanel() {
     };
   }, [fetchArtifact, applyArtifact]);
 
-  const planKey = wallet ? `${wallet.address}:${toHex(salt)}` : "";
-  const plan = planFor?.key === planKey ? planFor.plan : null;
+  // Everything the prediction is derived from, kept together so the UI can say
+  // which input a stale address belonged to instead of silently replacing it.
+  const prediction: DeployPredictionInputs = {
+    deployerPublicKey: wallet?.address ?? "",
+    saltHex: toHex(salt),
+    networkName: NETWORK.name,
+    networkPassphrase: NETWORK.passphrase,
+  };
+  const predictionProblem = wallet ? deployPredictionProblem(prediction) : null;
+  const planKey = wallet && !predictionProblem ? deployPredictionKey(prediction) : "";
+  const plan = planFor?.key === planKey && !predictionProblem ? planFor.plan : null;
+  const stalePlan = planFor && planFor.key !== planKey ? planFor : null;
+  const staleChanges = stalePlan ? deployPredictionChanges(stalePlan.prediction, prediction) : [];
   const deployCost =
     wallet && balance !== null
       ? deployCostBreakdown({
@@ -235,12 +420,19 @@ export function DeployPanel() {
       : null;
 
   useEffect(() => {
-    if (!wallet) return;
+    if (!wallet || predictionProblem) return;
     let cancelled = false;
     void (async () => {
       try {
         const next = await planDeploy(server, wallet.address, salt);
-        if (!cancelled) setPlanFor({ key: planKey, plan: next });
+        if (!cancelled) {
+          setPlanFor({
+            key: planKey,
+            plan: next,
+            prediction,
+            computedAt: new Date().toISOString(),
+          });
+        }
       } catch {
         // A plan that cannot be computed leaves the panel saying so, rather than
         // showing a plan for a different account.
@@ -249,17 +441,61 @@ export function DeployPanel() {
     return () => {
       cancelled = true;
     };
-  }, [server, wallet, salt, planKey]);
+    // `prediction` is rebuilt from these primitives; including it would restart
+    // the read on every render. `planKey` already changes with every input.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [server, wallet, salt, planKey, predictionProblem]);
 
-  // Asked whether the predicted address is already taken, because the salt is
-  // deterministic: reusing one from an earlier deployment is a collision the
-  // chain would only report at signing time.
+  // Inspect the predicted address before enabling deploy. Lookup failures do not
+  // mean the address is free, and an existing instance is read-only inspected.
   const predicted = plan?.predicted ?? "";
+  const currentPredictedInspection: PredictedInspection | null =
+    predicted === ""
+      ? null
+      : predictedInspection?.address === predicted
+        ? predictedInspection
+        : { address: predicted, state: "checking" };
+  const deployControl = writeControlState(wallet, {
+    busy: deploying,
+    extraDisabled: artifact?.ok !== true || currentPredictedInspection?.state !== "available",
+    label: "deploy a guard",
+  });
   useEffect(() => {
     let cancelled = false;
+    if (predicted === "") return;
     void (async () => {
-      const next = predicted === "" ? null : await contractAlreadyDeployed(server, predicted);
-      if (!cancelled) setCollision(next);
+      const lookup = await contractAlreadyDeployed(server, predicted);
+      if (cancelled) return;
+      if (lookup.error) {
+        setPredictedInspection({ address: predicted, state: "error", error: lookup.error });
+        return;
+      }
+      if (!lookup.exists) {
+        setPredictedInspection({ address: predicted, state: "available" });
+        return;
+      }
+
+      try {
+        const [wasm, identity] = await Promise.all([
+          fetchContractWasm(server, predicted),
+          verifyWasmIdentity(server, predicted),
+        ]);
+        const integrity = await buildIntegrityReport({
+          wasm,
+          reportedWasmHash: identity.reportedWasmHash,
+        });
+        if (!cancelled)
+          setPredictedInspection({ address: predicted, state: "existing", integrity, error: null });
+      } catch (caught) {
+        if (!cancelled) {
+          setPredictedInspection({
+            address: predicted,
+            state: "existing",
+            integrity: null,
+            error: caught instanceof Error ? caught.message : String(caught),
+          });
+        }
+      }
     })();
     return () => {
       cancelled = true;
@@ -429,6 +665,11 @@ export function DeployPanel() {
     // The worker will handle cancellation internally
   }
 
+  // The headline and tone for both outcomes are decided before render, from the
+  // results themselves, so a decline can never be worded as a broadcast failure.
+  const deployView = outcome === null ? null : deployOutcomeView(outcome);
+  const initView = initResult === null ? null : initOutcomeView(initResult);
+
   /**
    * The handoff record for the deploy on screen (#396).
    *
@@ -469,7 +710,7 @@ export function DeployPanel() {
 
   async function deploy() {
     setDeploying(true);
-    setError(null);
+    setFailure(null);
     setOutcome(null);
     setLiveSteps([]);
     try {
@@ -488,14 +729,21 @@ export function DeployPanel() {
       }
       await refresh();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      // A decline is not an error to blame the deploy for: it is classified here
+      // so a rejection that throws out of the write path still gets the explicit
+      // retry block rather than a generic failure banner (#291).
+      setFailure({
+        source: "deploy",
+        detail: caught instanceof Error ? caught.message : String(caught),
+        cancelled: isWalletCancellation(caught),
+      });
     } finally {
       setDeploying(false);
     }
   }
 
   async function initialize(target: string) {
-    setError(null);
+    setFailure(null);
     setInitResult(null);
     try {
       const result = await initializeGuard({
@@ -503,11 +751,18 @@ export function DeployPanel() {
         signer: signer(),
         guard: target,
         agentPubkeyHex: agentPubkey,
+        // The copy the operator was shown, so the pipeline can check it against
+        // the transaction it is about to simulate.
+        authorization: initializeAuthorization,
       });
       setInitResult(result);
-      await refresh();
+      if (result.kind !== "cancelled") await refresh();
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
+      setFailure({
+        source: "initialize",
+        detail: caught instanceof Error ? caught.message : String(caught),
+        cancelled: isWalletCancellation(caught),
+      });
     }
   }
 
@@ -557,7 +812,9 @@ export function DeployPanel() {
         )}
       </div>
 
-      {artifact && !artifact.ok && <ErrorBlock title="Deploy refused" detail={artifact.detail} />}
+      {artifact && !artifact.ok && (
+        <ErrorBlock title="Deploy refused" detail={artifact.detail} context="write" />
+      )}
       {artifact && artifact.ok && (
         <p className="tiny muted" style={{ marginTop: 8 }}>
           {artifact.detail}
@@ -567,39 +824,113 @@ export function DeployPanel() {
       <h3>What this deploy will do</h3>
       {!wallet ? (
         <p className="tiny muted">Connect the admin wallet to compute the contract address.</p>
-      ) : plan ? (
-        <div className="grid">
-          <div className="stat">
-            <div className="k">Predicted guard address</div>
-            <div className="v small mono" title={plan.predicted}>
-              {plan.predicted}
-            </div>
-            <div className="n">
-              computed before signing, then confirmed by reading the instance back{" "}
-              <CopyButton value={plan.predicted} label="predicted guard address" />
-            </div>
-          </div>
-          <div className="stat">
-            <div className="k">Pinned bytecode already on chain</div>
-            <div className="v small">{plan.codePresent ? "yes" : "no"}</div>
-            <div className="n">
-              {plan.codePresent
-                ? "one transaction: the create"
-                : "two transactions: upload, then create"}
-            </div>
-          </div>
+      ) : predictionProblem ? (
+        <div className="error" role="alert">
+          <span className="t">No address can be predicted yet</span>
+          <span className="tiny">{predictionProblem}</span>
         </div>
       ) : (
-        <p className="tiny muted">Working out the deploy plan...</p>
+        <>
+          <div className="grid">
+            <div className="stat">
+              <div className="k">Deployer</div>
+              <div className="v small mono" title={prediction.deployerPublicKey}>
+                {prediction.deployerPublicKey}
+              </div>
+              <div className="n">the account that signs the create transaction</div>
+            </div>
+            <div className="stat">
+              <div className="k">Salt (hex)</div>
+              <div className="v small mono" title={prediction.saltHex}>
+                {prediction.saltHex}
+              </div>
+              <div className="n">the only deploy-time lever over the address</div>
+            </div>
+            <div className="stat">
+              <div className="k">Network</div>
+              <div className="v small">{prediction.networkName}</div>
+              <div className="n">its passphrase is part of the derivation</div>
+            </div>
+            <div className="stat">
+              <div className="k">Predicted guard address</div>
+              <div className="v small mono" title={plan?.predicted ?? undefined}>
+                {plan?.predicted ?? "recomputing…"}
+              </div>
+              <div className="n">
+                computed before signing, then confirmed by reading the instance back{" "}
+                {plan && <CopyButton value={plan.predicted} label="predicted guard address" />}
+              </div>
+            </div>
+            {plan && (
+              <div className="stat">
+                <div className="k">Pinned bytecode already on chain</div>
+                <div className="v small">{plan.codePresent ? "yes" : "no"}</div>
+                <div className="n">
+                  {plan.codePresent
+                    ? "one transaction: the create"
+                    : "two transactions: upload, then create"}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <p className="tiny muted" style={{ marginTop: 8 }}>
+            {describeDeployPrediction(prediction)}
+          </p>
+        </>
       )}
 
-      {collision?.exists && (
-        <div className="error" role="alert" style={{ marginTop: 8 }}>
-          <span className="t">Address already taken</span>
+      {stalePlan && staleChanges.length > 0 && (
+        <div className="notice" role="status" style={{ marginTop: 8 }}>
+          <strong>Previous prediction is obsolete</strong>
           <span className="tiny">
-            A contract already lives at {predicted}. Generate a new salt or choose another before
-            signing — the deploy would fail on collision rather than overwrite anything.
+            The {staleChanges.join(" and ")} changed after the address{" "}
+            <span className="mono">{stalePlan.plan.predicted}</span> was predicted at{" "}
+            <span className="mono">{stalePlan.computedAt}</span>. That address is not current; the
+            prediction is being recomputed from the inputs above before anything can be signed.
           </span>
+        </div>
+      )}
+
+      {currentPredictedInspection?.state === "checking" && (
+        <p className="tiny muted" role="status">
+          Checking {predicted} on {NETWORK.name} before enabling deployment…
+        </p>
+      )}
+      {currentPredictedInspection?.state === "available" && (
+        <p className="tiny muted" role="status">
+          Fresh read on {NETWORK.name}: no instance exists at this address.
+        </p>
+      )}
+      {currentPredictedInspection?.state === "error" && (
+        <div className="error" role="alert" style={{ marginTop: 8 }}>
+          <strong>Predicted address could not be checked</strong>
+          <span className="tiny">
+            {currentPredictedInspection.error} Deployment stays disabled until the chain confirms
+            whether this address is free.
+          </span>
+        </div>
+      )}
+      {currentPredictedInspection?.state === "existing" && (
+        <div className="error" role="alert" style={{ marginTop: 8 }}>
+          <strong>Address already exists on {NETWORK.name}</strong>
+          <span className="tiny">
+            No create transaction will be submitted for this address. Change the deployer or salt to
+            derive a new address before deploying again.
+          </span>
+          {currentPredictedInspection.integrity ? (
+            <>
+              <strong>{currentPredictedInspection.integrity.headline}</strong>
+              <span className="tiny">
+                Bytecode verification: {currentPredictedInspection.integrity.verdict} against the
+                pinned artifact. {currentPredictedInspection.integrity.detail}
+              </span>
+            </>
+          ) : (
+            <span className="tiny">
+              Bytecode verification could not be completed: {currentPredictedInspection.error}
+            </span>
+          )}
         </div>
       )}
 
@@ -739,7 +1070,7 @@ export function DeployPanel() {
 
       {wallet && plan && deployCost && (
         <div className={deployCost.warning ? "error" : "notice info"} style={{ marginTop: 12 }}>
-          <strong>Deployment reserve check</strong>
+          <strong>Deployment reserve estimate</strong>
           <div
             className="tiny"
             style={{
@@ -750,24 +1081,36 @@ export function DeployPanel() {
             }}
           >
             <div>
-              <div className="tiny muted">Base tx fee</div>
-              <div className="mono">{deployCost.baseFeeXlm} XLM</div>
+              <div className="tiny muted">Base tx fee (estimate)</div>
+              <div className="mono">
+                {deployCost.baseFeeXlm} XLM ({deployCost.baseFeeXlmToStroops} stroops)
+              </div>
             </div>
             <div>
-              <div className="tiny muted">WASM upload</div>
-              <div className="mono">{deployCost.wasmUploadFeeXlm} XLM</div>
+              <div className="tiny muted">WASM upload (estimate)</div>
+              <div className="mono">
+                {deployCost.wasmUploadFeeXlm} XLM ({deployCost.wasmUploadFeeXlmToStroops} stroops)
+              </div>
             </div>
             <div>
-              <div className="tiny muted">Contract instance</div>
-              <div className="mono">{deployCost.contractInstanceFeeXlm} XLM</div>
+              <div className="tiny muted">Contract instance (estimate)</div>
+              <div className="mono">
+                {deployCost.contractInstanceFeeXlm} XLM (
+                {deployCost.contractInstanceFeeXlmToStroops} stroops)
+              </div>
             </div>
             <div>
-              <div className="tiny muted">Initial rent</div>
-              <div className="mono">{deployCost.initialRentDepositXlm} XLM</div>
+              <div className="tiny muted">Initial rent (estimate)</div>
+              <div className="mono">
+                {deployCost.initialRentDepositXlm} XLM ({deployCost.initialRentDepositXlmToStroops}{" "}
+                stroops)
+              </div>
             </div>
             <div>
-              <div className="tiny muted">Required total</div>
-              <div className="mono">{deployCost.totalRequiredXlm} XLM</div>
+              <div className="tiny muted">Required total (estimate)</div>
+              <div className="mono">
+                {deployCost.totalRequiredXlm} XLM ({deployCost.totalRequiredXlmToStroops} stroops)
+              </div>
             </div>
             <div>
               <div className="tiny muted">Wallet balance</div>
@@ -788,7 +1131,32 @@ export function DeployPanel() {
               XLM before signing.
             </div>
           )}
+          {/* Source note: fees are estimates based on network conditions and may vary at signing time */}
+          {deployCost.sourceNote && (
+            <div className="tiny" style={{ marginTop: 8, color: "var(--warn)" }}>
+              {deployCost.sourceNote}
+            </div>
+          )}
         </div>
+      )}
+
+      {wallet && (
+        <PendingActionSummary
+          snapshot={createPendingActionSnapshot({
+            account: wallet.address,
+            network: NETWORK.name,
+            actionName: "Deploy Guard",
+          })}
+          currentAccount={wallet.address}
+          currentNetwork={NETWORK.name}
+          onCancel={(reason) => {
+            setFailure({
+              source: "deploy",
+              detail: reason,
+              cancelled: true,
+            });
+          }}
+        />
       )}
 
       <div className="row" style={{ marginTop: 14 }}>
@@ -802,6 +1170,11 @@ export function DeployPanel() {
         <button
           className="secondary"
           onClick={() => {
+            // “Re-check” means ask the chain again, so the identity cached by
+            // the last read is dropped first — otherwise a mismatch could keep
+            // answering from a cache entry that read already disproved, and the
+            // only way back to a matching artifact would be a reload (issue #351).
+            invalidateWasmIdentityCache(server, PHASE1_ARTIFACT.guard);
             void fetchArtifact().then(applyArtifact);
           }}
           disabled={deploying}
@@ -821,20 +1194,69 @@ export function DeployPanel() {
         </div>
       )}
 
-      {error && <ErrorBlock title="The deploy could not be completed" detail={error} />}
+      {failure?.cancelled && (
+        <DeclinedBlock
+          title={
+            failure.source === "deploy"
+              ? "The deploy was declined in your wallet"
+              : "The initialization was declined in your wallet"
+          }
+          detail={failure.detail}
+          retryLabel={failure.source === "deploy" ? "Retry deploy" : "Retry initialize"}
+          onRetry={() =>
+            failure.source === "deploy" ? void deploy() : void initialize(outcome?.guard ?? "")
+          }
+          disabled={
+            failure.source === "deploy"
+              ? deployControl.disabled
+              : !wallet || !agentPubkeyValid || !initValidation.canDeploy
+          }
+        />
+      )}
+      {failure && !failure.cancelled && (
+        <ErrorBlock
+          title={
+            failure.source === "deploy"
+              ? "The deploy could not be completed"
+              : "The initialization could not be completed"
+          }
+          detail={failure.detail}
+          context="write"
+        />
+      )}
 
-      {outcome && (
-        <div className={outcome.verified ? "notice info" : "error"}>
-          <strong>
-            {outcome.verified
-              ? "Deployed and verified against the pinned artifact"
-              : outcome.readError !== null
-                ? "A contract was created, but its bytecode could not be read back"
-                : "A contract was created, but it is NOT the pinned artifact"}
-          </strong>
+      {outcome && deployView && (
+        <div
+          className={
+            deployView.tone === "info"
+              ? "notice info"
+              : deployView.tone === "warn"
+                ? "warn notice"
+                : "error"
+          }
+          data-testid="deploy-outcome"
+        >
+          <strong>{deployView.headline}</strong>
           <span className="tiny mono">{outcome.guard}</span>{" "}
           <CopyButton value={outcome.guard} label="deployed guard address" />
           <OutcomeList steps={outcome.steps} />
+          {deployView.detail && <span className="tiny mono">{deployView.detail}</span>}
+          {deployView.retryable && (
+            <div className="row" style={{ marginTop: 8 }}>
+              <button
+                onClick={() => void deploy()}
+                disabled={deployControl.disabled}
+                title={deployControl.title}
+              >
+                Retry deploy
+              </button>
+              <span className="tiny muted">
+                Salt, prediction and init inputs are unchanged. Retrying is a new action: it
+                re-simulates and builds a new sequence-number-bound transaction — the declined
+                prompt is never replayed, and nothing was broadcast by this attempt.
+              </span>
+            </div>
+          )}
           {outcome.readError !== null && (
             <p className="tiny" style={{ color: "var(--danger)" }}>
               The post-deploy read failed, so nothing about this instance&apos;s bytecode is
@@ -1121,6 +1543,13 @@ export function DeployPanel() {
 
       <InitChecklist validation={initValidation} />
 
+      <div style={{ marginTop: 12 }}>
+        <AuthorizationSummaryBlock
+          authorization={initializeAuthorization}
+          purpose="this initialization"
+        />
+      </div>
+
       <div className="row">
         <button
           disabled={!wallet || !agentPubkeyValid || !initValidation.canDeploy}
@@ -1138,28 +1567,90 @@ export function DeployPanel() {
         )}
       </div>
 
-      {initResult && (
-        <div className={initResult.kind === "submitted" ? "notice info" : "error"}>
-          <strong>
-            {initResult.kind === "submitted"
-              ? "initialize landed on chain"
-              : initResult.kind === "refused"
-                ? "initialize was refused before broadcast"
-                : "initialize was broadcast and rejected"}
-          </strong>
+      {initResult && initView && (
+        <div
+          className={
+            initView.tone === "info"
+              ? "notice info"
+              : initView.tone === "warn"
+                ? "warn notice"
+                : "error"
+          }
+          data-testid="init-outcome"
+        >
+          <strong>{initView.headline}</strong>
           {initResult.kind === "submitted" ? (
             <span className="tiny">
               {starLink(initResult.hash)} - ledger {initResult.ledger ?? "-"}
             </span>
           ) : (
-            <span className="tiny mono">
-              {initResult.kind === "exported" ? "Exported" : initResult.detail}
-            </span>
+            initView.detail && <span className="tiny mono">{initView.detail}</span>
+          )}
+          {initView.retryable && (
+            <div className="row" style={{ marginTop: 8 }}>
+              <button
+                onClick={() => void initialize(outcome?.guard ?? "")}
+                disabled={!wallet || !agentPubkeyValid || !initValidation.canDeploy}
+              >
+                Retry initialize
+              </button>
+              <span className="tiny muted">
+                The agent key, addresses and caps are unchanged. Retrying is a new action: it
+                re-simulates and builds a new sequence-number-bound transaction — the declined
+                prompt is never replayed, and nothing was broadcast by this attempt.
+              </span>
+            </div>
           )}
         </div>
       )}
 
       <MigrationWizard target={outcome?.guard ?? guard} />
+    </div>
+  );
+}
+
+/**
+ * A wallet decline, stated on its own terms (issue #291).
+ *
+ * Deliberately not an `ErrorBlock`: nothing failed, the operator decided. The
+ * block carries three things an operator needs after saying no — what did *not*
+ * happen (no signature, no broadcast), that the form is untouched, and that
+ * retrying is a new explicit action rather than a replay of the declined prompt.
+ * It never holds, logs or re-sends an envelope: there is nothing of that kind
+ * to hold.
+ */
+function DeclinedBlock({
+  title,
+  detail,
+  retryLabel,
+  onRetry,
+  disabled,
+}: {
+  title: string;
+  /** The wallet's own words about the decline, when it offered any. */
+  detail: string;
+  retryLabel: string;
+  onRetry: () => void;
+  /** The same gate as the panel's primary button: observer mode, blockers, busy. */
+  disabled: boolean;
+}) {
+  return (
+    <div className="warn notice" role="status" data-testid="declined-block">
+      <span className="t">{title}</span>
+      {detail !== "" && <span className="tiny mono">{detail}</span>}
+      <span className="tiny">
+        Nothing was signed and nothing was broadcast, so no transaction of this attempt exists to
+        look up. Your deployment inputs are unchanged.
+      </span>
+      <div className="row" style={{ marginTop: 8 }}>
+        <button onClick={onRetry} disabled={disabled}>
+          {retryLabel}
+        </button>
+        <span className="tiny muted">
+          Retrying re-simulates and builds a new sequence-number-bound transaction. Nothing is ever
+          resubmitted automatically.
+        </span>
+      </div>
     </div>
   );
 }

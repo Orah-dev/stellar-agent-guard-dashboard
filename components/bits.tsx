@@ -2,7 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import type { ReadResult } from "../lib/guard/chain.ts";
 import { SKELETON_CLASS } from "../lib/guard/statusReadState.ts";
@@ -15,16 +15,21 @@ import {
   formatStroopsWithUnit,
   type FormatStroopsOptions,
 } from "../lib/guard/formatters.ts";
+import { classifyFailure } from "../lib/guard/recoveryGuidance.ts";
+import { RecoveryGuidanceBlock } from "./RecoveryGuidance.tsx";
 
-export function Tabs() {
+export const Tabs = memo(function Tabs() {
   const pathname = usePathname();
-  const tabs = [
-    { href: "/", label: "Console" },
-    { href: "/fleet", label: "Fleet" },
-    { href: "/configure", label: "Configure" },
-  ];
+  const tabs = useMemo(
+    () => [
+      { href: "/", label: "Console" },
+      { href: "/fleet", label: "Fleet" },
+      { href: "/configure", label: "Configure" },
+    ],
+    [],
+  );
   return (
-    <nav className="tabs">
+    <nav className="tabs" aria-label="Primary">
       {tabs.map((tab) => (
         <Link
           key={tab.href}
@@ -36,7 +41,7 @@ export function Tabs() {
       ))}
     </nav>
   );
-}
+});
 
 /**
  * The enforcement boundary, shown wherever a capability is described.
@@ -93,11 +98,29 @@ export function WarningBanner({
   );
 }
 
-export function ErrorBlock({ title, detail }: { title: string; detail: string }) {
+export function ErrorBlock({
+  title,
+  detail,
+  context = "read",
+  stage,
+}: {
+  title: string;
+  detail: string;
+  /** Reads are safe to repeat; writes may already be in flight. */
+  context?: "read" | "write";
+  /** The write stage, when the caller knows it, sharpens the guidance. */
+  stage?: "discovery" | "enforcement" | "submission";
+}) {
+  const guidance = classifyFailure({
+    message: detail,
+    context,
+    ...(stage !== undefined ? { stage } : {}),
+  });
   return (
     <div className="error">
       <span className="t">{title}</span>
       <span className="mono">{detail}</span>
+      <RecoveryGuidanceBlock guidance={guidance} />
     </div>
   );
 }
@@ -191,6 +214,41 @@ export function Skeleton({ lines = 1, className = "" }: { lines?: number; classN
         />
       ))}
     </>
+  );
+}
+
+/**
+ * The empty-state primitive shared by every data surface (fleet table, telemetry
+ * feed, transaction history, chart).
+ *
+ * An empty state says what was looked for, why nothing is shown, and what the
+ * operator can do next. It never substitutes for a failed read: a read that did
+ * not succeed renders its error, not this component. Pass `action` for a
+ * recovery control (clear filters, register a guard) and `details` for a longer
+ * explanation or a documentation link.
+ */
+export function EmptyState({
+  title,
+  hint,
+  details,
+  action,
+  className = "",
+  testId,
+}: {
+  title: ReactNode;
+  hint: ReactNode;
+  details?: ReactNode;
+  action?: ReactNode;
+  className?: string;
+  testId?: string;
+}) {
+  return (
+    <div className={`empty-state${className ? ` ${className}` : ""}`} data-testid={testId}>
+      <strong>{title}</strong>
+      <span className="tiny muted">{hint}</span>
+      {details}
+      {action !== undefined && <div className="empty-state-action">{action}</div>}
+    </div>
   );
 }
 
@@ -297,14 +355,21 @@ export function AddressText({
 }): ReactNode {
   const label = useAddressLabel(address);
   const { masked } = usePrivacy();
-  const truncated = label ? short(address, 4, 4) : short(address);
-  const display = masked
-    ? label
-      ? `${label} (••••••••)`
-      : "••••••••"
-    : label
-      ? `${label} (${truncated})`
-      : truncated;
+  const truncated = useMemo(
+    () => (label ? short(address, 4, 4) : short(address)),
+    [label, address],
+  );
+  const display = useMemo(
+    () =>
+      masked
+        ? label
+          ? `${label} (••••••••)`
+          : "••••••••"
+        : label
+          ? `${label} (${truncated})`
+          : truncated,
+    [masked, label, truncated],
+  );
 
   return (
     <span
@@ -362,7 +427,12 @@ export function OutcomeList({
           <span
             className="pill"
             style={{
-              color: step.result.kind === "submitted" ? "var(--ok)" : "var(--danger)",
+              color:
+                step.result.kind === "submitted"
+                  ? "var(--ok)"
+                  : step.result.kind === "cancelled"
+                    ? "var(--warn)"
+                    : "var(--danger)",
             }}
           >
             {step.result.kind}
@@ -418,11 +488,16 @@ export interface AmountDisplayProps extends FormatStroopsOptions {
 export function AmountDisplay({ stroops, symbol, decimals }: AmountDisplayProps) {
   const [showRaw, setShowRaw] = useState(false);
   const { masked } = usePrivacy();
-  const human = formatStroopsWithUnit(stroops, {
-    ...(symbol !== undefined ? { symbol } : {}),
-    ...(decimals !== undefined ? { decimals } : {}),
-  });
-  const raw = formatRawStroops(stroops);
+  const human = useMemo(
+    () =>
+      formatStroopsWithUnit(stroops, {
+        ...(symbol !== undefined ? { symbol } : {}),
+        ...(decimals !== undefined ? { decimals } : {}),
+      }),
+    [stroops, symbol, decimals],
+  );
+  const raw = useMemo(() => formatRawStroops(stroops), [stroops]);
+  const toggleRaw = useCallback(() => setShowRaw((v) => !v), []);
 
   if (masked) {
     const unit = symbol ?? "XLM";
@@ -441,7 +516,7 @@ export function AmountDisplay({ stroops, symbol, decimals }: AmountDisplayProps)
     <button
       type="button"
       className="mono"
-      onClick={() => setShowRaw((v) => !v)}
+      onClick={toggleRaw}
       aria-label={
         showRaw ? `Raw amount: ${raw}` : `Amount: ${human}. Activate to show raw stroops.`
       }
