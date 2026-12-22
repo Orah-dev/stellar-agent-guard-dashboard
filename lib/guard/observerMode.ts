@@ -188,28 +188,3 @@ export function observerRestrictions(
   if (!isObserverSession(wallet)) return [];
   return OBSERVER_RESTRICTIONS.map((action) => ({ action, reason: WRITE_DISABLED_HINT }));
 }
-
-/** Raised when observer mode is asked to provide a signing identity. */
-export class ObserverWriteBlockedError extends Error {
-  readonly code = "OBSERVER_WRITE_BLOCKED";
-  constructor(action?: string) {
-    super(
-      `This console is in observer mode: no admin wallet is connected, so ${
-        action ? `${action} cannot be signed` : "nothing can be signed"
-      }. ${WRITE_DISABLED_HINT}.`,
-    );
-    this.name = "ObserverWriteBlockedError";
-  }
-}
-
-/**
- * Hard enforcement for the write boundary: return the signing address only
- * when a wallet is connected, otherwise throw.
- */
-export function assertWriteAllowed(
-  wallet: ObserverWalletState | null | undefined,
-  action?: string,
-): string {
-  if (isObserverSession(wallet)) throw new ObserverWriteBlockedError(action);
-  return wallet?.address as string;
-}
